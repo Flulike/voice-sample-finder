@@ -16,6 +16,7 @@ app = FastAPI(title="Voice Sample Finder for VoiceStudio")
 
 class SearchRequest(BaseModel):
     query: str
+    cv: str = ""
     platforms: list[str] = ["bilibili", "youtube"]
     limit: int = 8
     expand_keywords: bool = True
@@ -54,6 +55,7 @@ def api_search(req: SearchRequest) -> dict[str, Any]:
 
     results = search_all(
         q,
+        cv=req.cv.strip(),
         platforms=tuple(req.platforms),
         limit_per_platform=req.limit,
         expand_keywords=req.expand_keywords,
@@ -142,8 +144,9 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <div class="card">
     <div class="row" style="margin-bottom:10px;">
-      <input id="query" type="text" placeholder="输入角色/声优（如：涼風青葉 高田憂希）或直接粘贴 B站/YouTube/官网链接" value="涼風青葉 高田憂希" />
-      <input id="voiceName" type="text" placeholder="保存名称（如：aoba）" style="max-width:180px;" value="凉风青叶_高田忧希" />
+      <input id="query" type="text" placeholder="角色名（如：灰原哀 / 涼風青葉）或直接粘贴 B站/YouTube/官网链接" value="涼風青葉" />
+      <input id="cvName" type="text" placeholder="声优名（可选，如：林原めぐみ / 高田憂希）" style="max-width:220px;" value="高田憂希" />
+      <input id="voiceName" type="text" placeholder="保存名称（如：aoba）" style="max-width:160px;" value="凉风青叶" />
       <button id="searchBtn" onclick="doSearch()">搜索素材</button>
     </div>
     <div class="row" style="font-size:13px; color:var(--muted);">
@@ -192,7 +195,11 @@ async function doSearch() {
   try {
     const res = await fetch('/api/search', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ query: document.getElementById('query').value, platforms })
+      body: JSON.stringify({
+        query: document.getElementById('query').value,
+        cv: document.getElementById('cvName').value,
+        platforms
+      })
     });
     const data = await res.json();
     const box = document.getElementById('results');

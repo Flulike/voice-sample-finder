@@ -28,14 +28,15 @@ def _fmt_dur(sec: float | None) -> str:
 
 @app.command()
 def search(
-    query: str = typer.Argument(..., help="Character / CV name, e.g. '涼風青葉 高田憂希'"),
+    query: str = typer.Argument(..., help="Character name (or query), e.g. '灰原哀' or '涼風青葉'"),
+    cv: str = typer.Option("", "--cv", help="Optional CV / voice actor name, e.g. '林原めぐみ'"),
     platforms: str = typer.Option("bilibili,youtube", help="Comma-separated: bilibili,youtube"),
     limit: int = typer.Option(8, help="Max results per platform per query"),
     raw_query: bool = typer.Option(False, help="Do not expand query with voice keywords"),
 ) -> None:
-    """Search Bilibili & YouTube for voice-sample candidates."""
+    """Search Bilibili & YouTube for relevant voice-sample candidates."""
     plats = tuple(p.strip().lower() for p in platforms.split(",") if p.strip())
-    results = search_all(query, platforms=plats, limit_per_platform=limit, expand_keywords=not raw_query)
+    results = search_all(query, cv=cv, platforms=plats, limit_per_platform=limit, expand_keywords=not raw_query)
 
     table = Table(title=f"Voice Sample Candidates: {query}")
     table.add_column("#", style="dim", width=3)
@@ -108,7 +109,8 @@ def fetch(
 
 @app.command()
 def auto(
-    query: str = typer.Argument(..., help="Character / CV name to search and auto-prepare"),
+    query: str = typer.Argument(..., help="Character name to search and auto-prepare"),
+    cv: str = typer.Option("", "--cv", help="Optional CV / voice actor name"),
     name: Optional[str] = typer.Option(None, "--name", "-n", help="Output folder name"),
     platforms: str = typer.Option("bilibili,youtube", help="Comma-separated: bilibili,youtube"),
     out: Path = typer.Option(DEFAULT_OUTPUT_ROOT, "--out", "-o", help="Output directory"),
@@ -123,6 +125,7 @@ def auto(
     whisper_lang = None if (lang is None or lang.lower() == "auto") else lang
     candidates, sample = auto_find_and_prepare(
         query=query,
+        cv=cv,
         name=name,
         platforms=plats,
         output_root=out,

@@ -164,6 +164,7 @@ def prepare_from_url(
 
 def auto_find_and_prepare(
     query: str,
+    cv: str = "",
     name: str | None = None,
     platforms: tuple[str, ...] = ("bilibili", "youtube"),
     output_root: Path = DEFAULT_OUTPUT_ROOT,
@@ -175,7 +176,7 @@ def auto_find_and_prepare(
     max_eval: int = 4,
 ) -> tuple[list[SearchResult], PreparedSample | None]:
     """Search candidates, evaluate up to max_eval valid speech sources, and keep the cleanest continuous one."""
-    candidates = search_all(query, platforms=platforms, limit_per_platform=8)
+    candidates = search_all(query, cv=cv, platforms=platforms, limit_per_platform=8)
     label = name or query
 
     ordered = sorted(
