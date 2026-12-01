@@ -226,7 +226,7 @@ def _frame_rms_db(samples: np.ndarray, sr: int, hop_sec: float = 0.02, win_sec: 
 def _adaptive_speech_runs(
     rms_db: np.ndarray,
     hop_sec: float = 0.02,
-    min_gap_sec: float = 0.42,
+    min_gap_sec: float = 0.65,
     min_run_sec: float = 0.8,
 ) -> list[tuple[float, float]]:
     """Segment audio into continuous speech runs using an adaptive threshold.
@@ -351,17 +351,21 @@ def evaluate_window_quality(
                     splice_jumps += 1
             prev_spec = vec
 
-    # Continuity score strongly enforces: continuous 10s > stitched 20s
+    # Continuity score: continuous 10s+ unbroken speech scores highest,
+    # while brief natural sentence pauses (<=0.8s) without splice jumps only mildly penalize.
     unbroken_ratio = min(1.0, longest_run / max(10.0, dur * 0.85))
-    continuity_score = unbroken_ratio - 0.24 * pause_count - 0.20 * splice_jumps
-    if longest_run >= 10.0 and pause_count == 0:
-        continuity_score = max(continuity_score, 0.95)
+    continuity_score = unbroken_ratio - 0.14 * pause_count - 0.25 * splice_jumps
+    if longest_run >= 10.0 and pause_count == 0 and splice_jumps == 0:
+        continuity_score = max(continuity_score, 0.96)
+    elif speech_ratio >= 0.72 and splice_jumps == 0 and longest_run >= 4.5:
+        continuity_score = max(continuity_score, 0.45)
     continuity_score = float(np.clip(continuity_score, 0.0, 1.0))
 
-    # 2) Dryness / No-BGM score
+    # 2) Dryness / No-BGM score (true dry studio voice drops below -52 dBFS in pauses)
+    p5 = float(np.percentile(win_rms, 5))
     p10 = float(np.percentile(win_rms, 10))
     p85 = float(np.percentile(win_rms, 85))
-    dyn_range = p85 - p10
+    snr_p5 = p85 - p5
 
     # Spectral vocal concentration: speech core (180-3600 Hz) vs bass/high-freq BGM bed (<110 Hz or >4800 Hz)
     dryness_spec = 0.7
@@ -374,11 +378,14 @@ def evaluate_window_quality(
         bg_ratio = (bass_e + hi_e) / core_e
         dryness_spec = float(np.clip(1.0 - max(0.0, bg_ratio - 0.12) * 1.4, 0.0, 1.0))
 
-    # Dynamic range >= 18 dB indicates clean gaps/breaths; < 11 dB indicates constant BGM bed
-    dyn_score = float(np.clip((dyn_range - 8.0) / 14.0, 0.0, 1.0))
-    # Also penalize high background floor (>-36 dBFS relative to peak)
-    floor_score = float(np.clip((-30.0 - (p10 - p85 + 20.0)) / 14.0, 0.0, 1.0)) if dyn_range < 22 else 1.0
-    dryness_score = float(np.clip(0.55 * dyn_score + 0.30 * dryness_spec + 0.15 * floor_score, 0.0, 1.0))
+    # Pure dry voice: snr_p5 >= 38 dB and p5 <= -52 dBFS.
+    # Audible soft BGM (-35 to -44 dBFS, snr_p5 ~ 22-30 dB) scores 0.20-0.50 and triggers warning.
+    snr_score = float(np.clip((snr_p5 - 18.0) / 22.0, 0.0, 1.0))
+    abs_floor_score = float(np.clip((-p5 - 32.0) / 22.0, 0.0, 1.0))
+    quiet_floor_score = 0.55 * snr_score + 0.45 * abs_floor_score
+    dryness_score = float(np.clip(0.75 * quiet_floor_score + 0.25 * dryness_spec, 0.0, 1.0))
+    if p5 > -47.0 and snr_p5 < 34.0:
+        dryness_score = min(dryness_score, 0.52)
 
     # 3) Single-speaker purity via F0 pitch consistency
     f0s: list[float] = []
@@ -410,21 +417,24 @@ def evaluate_window_quality(
 
     if continuity_score < 0.6:
         warnings.append(f"存在拼接/停顿感（最长连续 {longest_run:.1f}s，停顿 {pause_count} 次）")
-    if dryness_score < 0.52:
-        warnings.append("检测到可能含背景音乐或底噪（建议试听或更换纯干声源）")
+    if dryness_score < 0.58:
+        warnings.append(f"检测到背景音乐或底噪（静音底噪 {p5:.1f} dBFS，信噪比 {snr_p5:.0f} dB）")
 
     # 4) Duration preference (gentle tie-breaker inside [min, max])
     dur_score = float(np.clip(1.0 - abs(dur - prefer_sec) / max(dur, prefer_sec, 1.0) * 0.4, 0.5, 1.0))
 
     overall = (
-        0.42 * continuity_score
-        + 0.30 * dryness_score
+        0.34 * continuity_score
+        + 0.38 * dryness_score
         + 0.20 * single_speaker_score
         + 0.08 * dur_score
     )
     # Extra penalty if speech ratio itself is too sparse
     if speech_ratio < 0.72:
         overall *= 0.8
+    # Do not rank a BGM-heavy clip above a genuinely dry studio clip
+    if dryness_score < 0.55:
+        overall *= 0.82
 
     return ClipWindow(
         start=round(start, 2),
