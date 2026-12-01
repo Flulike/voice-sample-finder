@@ -11,28 +11,32 @@ from yt_dlp import YoutubeDL
 
 from .models import SearchResult
 
-# Keywords that usually indicate clean solo voice material vs music/singing.
+# Keywords that usually indicate clean, dry, solo continuous voice material.
 POSITIVE_KEYWORDS = (
+    "無bgm",
+    "无bgm",
+    "bgmなし",
+    "干声",
+    "纯人声",
+    "純粋",
     "ボイスサンプル",
     "サンプルボイス",
     "voice sample",
+    "モノローグ",
+    "朗読",
+    "ひとりしゃべり",
+    "フリートーク",
+    "ラジオ",
+    "广播",
+    "生放送",
     "voice lines",
     "voicelines",
     "セリフ",
     "台词",
     "台本",
     "语音",
-    "干声",
-    "纯人声",
     "声优",
-    "朗読",
-    "ラジオ",
-    "广播",
-    "生放送",
     "monologue",
-    "soundboard",
-    "素材",
-    "名言",
     "トーク",
     "interview",
 )
@@ -54,9 +58,14 @@ NEGATIVE_KEYWORDS = (
     "ending",
     "live concert",
     "歌枠",
-    "bgm",
     "ost",
     "reaction",
+    "名言集",
+    "語録",
+    "语录",
+    "掛け合い",
+    "対談",
+    "コラボ",
 )
 
 DEFAULT_HEADERS = {
@@ -86,18 +95,18 @@ def score_candidate(title: str, duration: float | None, channel: str = "") -> tu
         reasons.append(f"-music/noise({','.join(neg_hits[:2])})")
 
     if duration is not None:
-        if 12 <= duration <= 24:
+        if 10 <= duration <= 20:
             score += 30.0
-            reasons.append("exact 12-24s")
-        elif 24 < duration <= 180:
+            reasons.append("exact 10-20s")
+        elif 20 < duration <= 180:
             score += 24.0
-            reasons.append("good 24s-3m source")
+            reasons.append("good 20s-3m source")
         elif 180 < duration <= 900:
             score += 14.0
             reasons.append("long source (needs slicing)")
-        elif 6 <= duration < 12:
-            score += 6.0
-            reasons.append("short 6-12s")
+        elif 6 <= duration < 10:
+            score += 4.0
+            reasons.append("short 6-10s")
         elif duration < 6:
             score -= 15.0
             reasons.append("too short <6s")
@@ -293,12 +302,12 @@ def extract_direct_audio_links(page_url: str) -> list[SearchResult]:
 
 
 def build_search_queries(subject: str) -> list[str]:
-    """Expand a user query into targeted voice-sample queries."""
+    """Expand a user query into targeted dry solo voice-sample queries."""
     base = subject.strip()
     return [
-        f"{base} セリフ ボイス",
-        f"{base} 台词 语音 干声",
-        f"{base} ボイスサンプル",
+        f"{base} ボイスサンプル 無BGM",
+        f"{base} 干声 无BGM 语音",
+        f"{base} ラジオ トーク",
         base,
     ]
 

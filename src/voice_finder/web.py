@@ -24,9 +24,9 @@ class SearchRequest(BaseModel):
 class FetchRequest(BaseModel):
     url: str
     name: str
-    min_sec: float = 12.0
-    max_sec: float = 24.0
-    prefer_sec: float = 18.0
+    min_sec: float = 10.0
+    max_sec: float = 20.0
+    prefer_sec: float = 14.0
     language: str | None = "ja"
     whisper_model: str = "small"
 
@@ -138,7 +138,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
 <div class="wrap">
   <h1>Voice Sample Finder</h1>
-  <div class="sub">专为 <strong>VoiceStudio</strong> 打造的参考音色素材检索、12–24s 智能切片与台本生成工具</div>
+  <div class="sub">专为 <strong>VoiceStudio</strong> 打造的参考音色素材检索、<strong>10–20s 连续纯干声</strong>切片与台本生成工具（连续 10s 优先于拼接 20s）</div>
 
   <div class="card">
     <div class="row" style="margin-bottom:10px;">
@@ -149,7 +149,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="row" style="font-size:13px; color:var(--muted);">
       <label><input type="checkbox" id="platBili" checked /> Bilibili</label>
       <label><input type="checkbox" id="platYt" checked /> YouTube</label>
-      <label>目标时长：<input id="minSec" type="number" value="12" style="width:68px;padding:5px 8px;" /> – <input id="maxSec" type="number" value="24" style="width:68px;padding:5px 8px;" /> 秒</label>
+      <label>目标时长：<input id="minSec" type="number" value="10" style="width:68px;padding:5px 8px;" /> – <input id="maxSec" type="number" value="20" style="width:68px;padding:5px 8px;" /> 秒</label>
       <label>语言：
         <select id="lang" style="padding:5px 8px;">
           <option value="ja" selected>日语 (ja)</option>
@@ -207,7 +207,7 @@ async function doSearch() {
       div.innerHTML = `
         <div class="title"><span class="badge ${r.platform}">${r.platform}</span>${r.title}</div>
         <div class="meta">评分: ${r.score} · 时长: ${fmtDur(r.duration)} · UP主/频道: ${r.channel || '-'} · 特征: ${r.reason} · <a href="${r.url}" target="_blank">打开原链接</a></div>
-        <button onclick='doFetch(${JSON.stringify(r.url)}, this)'>下载并制作 12-24s 素材 + 台本</button>
+        <button onclick='doFetch(${JSON.stringify(r.url)}, this)'>下载并制作 10-20s 连续纯干声 + 台本</button>
       `;
       box.appendChild(div);
     });
@@ -218,17 +218,17 @@ async function doSearch() {
 }
 async function doFetch(url, btn) {
   const st = document.getElementById('searchStatus');
-  btn.disabled = true; btn.textContent = '下载切片 + Whisper 转录中...';
-  st.className = 'status'; st.textContent = '正在下载音频、检测语音区间并生成台本（首次运行需下载 Whisper 模型，请稍候）...';
+  btn.disabled = true; btn.textContent = '下载切片 + 质量评估 + Whisper 转录中...';
+  st.className = 'status'; st.textContent = '正在下载音频、筛选连续单人无BGM片段并生成台本...';
   try {
     const res = await fetch('/api/fetch', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({
         url,
         name: document.getElementById('voiceName').value || document.getElementById('query').value,
-        min_sec: Number(document.getElementById('minSec').value || 12),
-        max_sec: Number(document.getElementById('maxSec').value || 24),
-        prefer_sec: Math.round((Number(document.getElementById('minSec').value || 12) + Number(document.getElementById('maxSec').value || 24)) / 2),
+        min_sec: Number(document.getElementById('minSec').value || 10),
+        max_sec: Number(document.getElementById('maxSec').value || 20),
+        prefer_sec: Math.round((Number(document.getElementById('minSec').value || 10) + Number(document.getElementById('maxSec').value || 20)) / 2),
         language: document.getElementById('lang').value
       })
     });
@@ -239,7 +239,7 @@ async function doFetch(url, btn) {
   } catch (e) {
     st.className = 'status err'; st.textContent = '制作失败: ' + e.message;
   } finally {
-    btn.disabled = false; btn.textContent = '下载并制作 12-24s 素材 + 台本';
+    btn.disabled = false; btn.textContent = '下载并制作 10-20s 连续纯干声 + 台本';
   }
 }
 async function loadLibrary() {
@@ -253,14 +253,19 @@ async function loadLibrary() {
   data.items.forEach(item => {
     const div = document.createElement('div');
     div.className = 'item';
-    const clipsHtml = (item.clips || []).map(c => `
+    const clipsHtml = (item.clips || []).map(c => {
+      const warnHtml = (c.warnings || []).map(w => `<div class="meta" style="color:#ffd166;">⚠ ${w}</div>`).join('');
+      const qual = `连续性 ${Math.round((c.continuity_score || 0)*100)}% (最长连续段 ${c.longest_run_sec || 0}s, 停顿 ${c.pause_count ?? 0}次) · 无BGM ${Math.round((c.dryness_score || 0)*100)}% · 单人 ${Math.round((c.single_speaker_score || 0)*100)}%`;
+      return `
       <div style="margin-top:10px;">
-        <div class="meta"><span class="badge">${c.label}</span> 时长: <strong>${c.duration}s</strong> (片段 ${c.start_sec}s–${c.end_sec}s, 语音占比 ${Math.round(c.speech_ratio*100)}%) · 路径: <code>${c.wav_path}</code></div>
+        <div class="meta"><span class="badge">${c.label}</span> 时长: <strong>${c.duration}s</strong> (${c.start_sec}s–${c.end_sec}s) · ${qual} · 路径: <code>${c.wav_path}</code></div>
+        ${warnHtml}
         <audio controls src="/api/audio?path=${encodeURIComponent(c.wav_path)}"></audio>
         <div class="transcript">${c.transcript || '(未识别到文本)'}</div>
         <button class="secondary" onclick='navigator.clipboard.writeText(${JSON.stringify(c.transcript || "")})'>复制台本</button>
       </div>
-    `).join('');
+    `;
+    }).join('');
     div.innerHTML = `
       <div class="title">${item.name} <span class="badge ${item.platform}">${item.platform}</span></div>
       <div class="meta">来源: <a href="${item.source_url}" target="_blank">${item.source_title}</a></div>

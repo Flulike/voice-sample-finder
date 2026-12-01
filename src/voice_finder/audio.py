@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
@@ -10,6 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 import imageio_ffmpeg
+import numpy as np
 from yt_dlp import YoutubeDL
 
 from .models import ClipWindow, SilenceInterval
@@ -38,15 +38,24 @@ def get_wav_duration(wav_path: Path) -> float:
         return frames / float(rate) if rate else 0.0
 
 
+def load_pcm_wav(wav_path: Path) -> tuple[np.ndarray, int]:
+    """Load a mono 16-bit PCM WAV file into float32 [-1, 1] array."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        channels = wf.getnchannels()
+        frames = wf.readframes(wf.getnframes())
+    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
+    return samples, sr
+
+
 def download_audio_and_subs(
     url: str,
     work_dir: Path,
     cookies_from_browser: str | None = None,
 ) -> tuple[Path, str, str, list[Path]]:
-    """Download best audio (and subtitles if available) from URL.
-
-    Returns (raw_audio_path, title, platform, subtitle_paths).
-    """
+    """Download best audio from URL (with httpx CDN fallback for Bilibili)."""
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if is_direct_audio_url(url):
@@ -76,8 +85,6 @@ def download_audio_and_subs(
         try:
             info = ydl.extract_info(url, download=True)
         except Exception:
-            # Fallback: extract format URLs and stream best audio via httpx
-            # (handles CDN nodes like Bilibili HTTP 567 on urllib).
             info = ydl.extract_info(url, download=False)
             if isinstance(info, dict) and info.get("entries"):
                 info = info["entries"][0]
@@ -203,110 +210,322 @@ def detect_silences(
     return silences
 
 
-def _speech_segments(duration: float, silences: list[SilenceInterval]) -> list[tuple[float, float]]:
-    segs: list[tuple[float, float]] = []
-    cursor = 0.0
-    for s in sorted(silences, key=lambda x: x.start):
-        if s.start > cursor + 0.05:
-            segs.append((cursor, s.start))
-        cursor = max(cursor, s.end)
-    if duration > cursor + 0.05:
-        segs.append((cursor, duration))
-    return segs
+def _frame_rms_db(samples: np.ndarray, sr: int, hop_sec: float = 0.02, win_sec: float = 0.04) -> np.ndarray:
+    hop = max(1, int(sr * hop_sec))
+    win = max(hop, int(sr * win_sec))
+    if len(samples) < win:
+        rms = float(np.sqrt(np.mean(samples**2) + 1e-12))
+        return np.array([20.0 * np.log10(rms + 1e-9)], dtype=np.float32)
+    n_frames = 1 + (len(samples) - win) // hop
+    idx = np.arange(win)[None, :] + (np.arange(n_frames) * hop)[:, None]
+    frames = samples[idx]
+    rms = np.sqrt(np.mean(frames**2, axis=1) + 1e-12)
+    return (20.0 * np.log10(rms + 1e-9)).astype(np.float32)
 
 
-def _speech_seconds_in_range(
-    speech_segs: list[tuple[float, float]],
+def _adaptive_speech_runs(
+    rms_db: np.ndarray,
+    hop_sec: float = 0.02,
+    min_gap_sec: float = 0.42,
+    min_run_sec: float = 0.8,
+) -> list[tuple[float, float]]:
+    """Segment audio into continuous speech runs using an adaptive threshold.
+
+    Relative thresholding catches pauses even when faint room tone or low BGM is present.
+    """
+    if len(rms_db) == 0:
+        return []
+    speech_lvl = float(np.percentile(rms_db, 88))
+    floor_lvl = float(np.percentile(rms_db, 12))
+    # Threshold sits below active speech, but above floor if dynamic range exists
+    thresh = max(-42.0, min(speech_lvl - 14.0, (speech_lvl + floor_lvl) * 0.5 + 2.0))
+    if speech_lvl - floor_lvl < 8.0:
+        # Very compressed / BGM-heavy: use stricter relative cut
+        thresh = speech_lvl - 8.5
+
+    active = rms_db >= thresh
+    min_gap_frames = max(1, int(round(min_gap_sec / hop_sec)))
+
+    # Close tiny consonant/breath gaps <= min_gap_frames
+    closed = active.copy()
+    i = 0
+    n = len(closed)
+    while i < n:
+        if not closed[i]:
+            j = i
+            while j < n and not closed[j]:
+                j += 1
+            if i > 0 and j < n and (j - i) < min_gap_frames:
+                closed[i:j] = True
+            i = j
+        else:
+            i += 1
+
+    runs: list[tuple[float, float]] = []
+    i = 0
+    while i < n:
+        if closed[i]:
+            j = i
+            while j < n and closed[j]:
+                j += 1
+            t0 = i * hop_sec
+            t1 = j * hop_sec
+            if (t1 - t0) >= min_run_sec:
+                runs.append((t0, t1))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def _estimate_f0_hz(frame: np.ndarray, sr: int) -> float | None:
+    """Fast autocorrelation pitch estimate for voiced speech frames."""
+    frame = frame - np.mean(frame)
+    energy = float(np.dot(frame, frame))
+    if energy < 1e-5:
+        return None
+    corr = np.correlate(frame, frame, mode="full")[len(frame) - 1 :]
+    min_lag = max(1, int(sr / 480.0))
+    max_lag = min(len(corr) - 1, int(sr / 70.0))
+    if max_lag <= min_lag:
+        return None
+    seg = corr[min_lag:max_lag]
+    peak_idx = int(np.argmax(seg))
+    peak_val = float(seg[peak_idx])
+    if peak_val / (corr[0] + 1e-12) < 0.45:
+        return None
+    return sr / float(min_lag + peak_idx)
+
+
+def evaluate_window_quality(
+    samples: np.ndarray,
+    sr: int,
+    rms_db: np.ndarray,
+    runs: list[tuple[float, float]],
     start: float,
     end: float,
-) -> float:
-    total = 0.0
-    for s0, s1 in speech_segs:
-        ov = min(end, s1) - max(start, s0)
-        if ov > 0:
-            total += ov
-    return total
+    hop_sec: float = 0.02,
+    prefer_sec: float = 14.0,
+) -> ClipWindow:
+    """Score a candidate [start, end] clip on continuity, dryness (no-BGM), and single-speaker purity."""
+    dur = max(0.01, end - start)
+    s_idx = max(0, int(start * sr))
+    e_idx = min(len(samples), int(end * sr))
+    clip = samples[s_idx:e_idx]
+
+    f0_idx = max(0, int(start / hop_sec))
+    f1_idx = min(len(rms_db), max(f0_idx + 1, int(end / hop_sec)))
+    win_rms = rms_db[f0_idx:f1_idx]
+
+    # 1) Continuity & splice analysis from runs overlapping [start, end]
+    overlapping: list[tuple[float, float]] = []
+    for r0, r1 in runs:
+        ov0, ov1 = max(start, r0), min(end, r1)
+        if ov1 > ov0 + 0.1:
+            overlapping.append((ov0, ov1))
+
+    speech_sec = sum(b - a for a, b in overlapping)
+    speech_ratio = min(1.0, speech_sec / dur)
+    longest_run = max((b - a for a, b in overlapping), default=0.0)
+    pause_count = max(0, len(overlapping) - 1)
+
+    # Check spectral / background-floor splice jumps between consecutive 1s chunks
+    splice_jumps = 0
+    chunk_len = sr
+    if len(clip) >= chunk_len * 2:
+        prev_spec: np.ndarray | None = None
+        for pos in range(0, len(clip) - chunk_len + 1, chunk_len):
+            seg = clip[pos : pos + chunk_len]
+            mag = np.abs(np.fft.rfft(seg * np.hanning(len(seg)))) + 1e-9
+            freqs = np.fft.rfftfreq(len(seg), 1.0 / sr)
+            # Coarse 8-band energy profile (normalized)
+            bands = []
+            for lo, hi in ((50, 150), (150, 350), (350, 700), (700, 1400), (1400, 2800), (2800, 5000), (5000, 8000)):
+                m = (freqs >= lo) & (freqs < hi)
+                bands.append(float(np.mean(np.log10(mag[m] + 1e-6))) if np.any(m) else -6.0)
+            vec = np.array(bands, dtype=np.float32)
+            vec = vec - np.mean(vec)
+            if prev_spec is not None:
+                diff = float(np.linalg.norm(vec - prev_spec))
+                if diff > 2.3:
+                    splice_jumps += 1
+            prev_spec = vec
+
+    # Continuity score strongly enforces: continuous 10s > stitched 20s
+    unbroken_ratio = min(1.0, longest_run / max(10.0, dur * 0.85))
+    continuity_score = unbroken_ratio - 0.24 * pause_count - 0.20 * splice_jumps
+    if longest_run >= 10.0 and pause_count == 0:
+        continuity_score = max(continuity_score, 0.95)
+    continuity_score = float(np.clip(continuity_score, 0.0, 1.0))
+
+    # 2) Dryness / No-BGM score
+    p10 = float(np.percentile(win_rms, 10))
+    p85 = float(np.percentile(win_rms, 85))
+    dyn_range = p85 - p10
+
+    # Spectral vocal concentration: speech core (180-3600 Hz) vs bass/high-freq BGM bed (<110 Hz or >4800 Hz)
+    dryness_spec = 0.7
+    if len(clip) >= 2048:
+        mag = np.abs(np.fft.rfft(clip)) ** 2
+        freqs = np.fft.rfftfreq(len(clip), 1.0 / sr)
+        core_e = float(np.sum(mag[(freqs >= 180) & (freqs <= 3600)])) + 1e-12
+        bass_e = float(np.sum(mag[(freqs >= 30) & (freqs < 110)]))
+        hi_e = float(np.sum(mag[(freqs >= 4800) & (freqs <= 11000)]))
+        bg_ratio = (bass_e + hi_e) / core_e
+        dryness_spec = float(np.clip(1.0 - max(0.0, bg_ratio - 0.12) * 1.4, 0.0, 1.0))
+
+    # Dynamic range >= 18 dB indicates clean gaps/breaths; < 11 dB indicates constant BGM bed
+    dyn_score = float(np.clip((dyn_range - 8.0) / 14.0, 0.0, 1.0))
+    # Also penalize high background floor (>-36 dBFS relative to peak)
+    floor_score = float(np.clip((-30.0 - (p10 - p85 + 20.0)) / 14.0, 0.0, 1.0)) if dyn_range < 22 else 1.0
+    dryness_score = float(np.clip(0.55 * dyn_score + 0.30 * dryness_spec + 0.15 * floor_score, 0.0, 1.0))
+
+    # 3) Single-speaker purity via F0 pitch consistency
+    f0s: list[float] = []
+    frame_len = int(sr * 0.04)
+    step = int(sr * 0.08)
+    for pos in range(0, max(0, len(clip) - frame_len), step):
+        seg = clip[pos : pos + frame_len]
+        if float(np.sqrt(np.mean(seg**2))) < 0.02:
+            continue
+        f0 = _estimate_f0_hz(seg, sr)
+        if f0 is not None:
+            f0s.append(f0)
+
+    single_speaker_score = 0.85
+    warnings: list[str] = []
+    if len(f0s) >= 8:
+        arr = np.array(f0s, dtype=np.float32)
+        low_male_ratio = float(np.mean(arr < 155.0))
+        high_female_ratio = float(np.mean(arr > 205.0))
+        q25, q75 = np.percentile(arr, [25, 75])
+        med = float(np.median(arr))
+        iqr_rel = float((q75 - q25) / max(med, 1.0))
+        # Bimodal male + female voices in same clip
+        mixed_gender_penalty = 0.65 if (low_male_ratio > 0.18 and high_female_ratio > 0.25) else 0.0
+        spread_penalty = max(0.0, iqr_rel - 0.35) * 1.1
+        single_speaker_score = float(np.clip(1.0 - mixed_gender_penalty - spread_penalty, 0.0, 1.0))
+        if mixed_gender_penalty > 0:
+            warnings.append("检测到疑有男女/多人声线混入")
+
+    if continuity_score < 0.6:
+        warnings.append(f"存在拼接/停顿感（最长连续 {longest_run:.1f}s，停顿 {pause_count} 次）")
+    if dryness_score < 0.52:
+        warnings.append("检测到可能含背景音乐或底噪（建议试听或更换纯干声源）")
+
+    # 4) Duration preference (gentle tie-breaker inside [min, max])
+    dur_score = float(np.clip(1.0 - abs(dur - prefer_sec) / max(dur, prefer_sec, 1.0) * 0.4, 0.5, 1.0))
+
+    overall = (
+        0.42 * continuity_score
+        + 0.30 * dryness_score
+        + 0.20 * single_speaker_score
+        + 0.08 * dur_score
+    )
+    # Extra penalty if speech ratio itself is too sparse
+    if speech_ratio < 0.72:
+        overall *= 0.8
+
+    return ClipWindow(
+        start=round(start, 2),
+        end=round(end, 2),
+        speech_ratio=round(speech_ratio, 3),
+        speech_seconds=round(speech_sec, 2),
+        longest_run_sec=round(longest_run, 2),
+        pause_count=pause_count,
+        splice_jumps=splice_jumps,
+        continuity_score=round(continuity_score, 3),
+        dryness_score=round(dryness_score, 3),
+        single_speaker_score=round(single_speaker_score, 3),
+        overall_score=round(float(overall), 3),
+        warnings=warnings,
+    )
 
 
 def select_best_window(
-    duration: float,
-    silences: list[SilenceInterval],
-    min_sec: float = 12.0,
-    max_sec: float = 24.0,
-    prefer_sec: float = 18.0,
+    wav_path: Path,
+    min_sec: float = 10.0,
+    max_sec: float = 20.0,
+    prefer_sec: float = 14.0,
 ) -> ClipWindow:
-    """Pick the cleanest contiguous speech window within [min_sec, max_sec].
+    """Pick the cleanest, most continuous single-speaker speech window within [min_sec, max_sec].
 
-    Anchors candidate start/end boundaries on natural speech segment edges so
-    sentences are not cut mid-word whenever possible.
+    Prioritizes continuous uninterrupted speech (e.g. continuous 10s >> stitched 20s).
     """
-    speech_segs = _speech_segments(duration, silences)
-    if not speech_segs:
+    samples, sr = load_pcm_wav(wav_path)
+    duration = len(samples) / float(sr) if sr else 0.0
+    hop_sec = 0.02
+    rms_db = _frame_rms_db(samples, sr, hop_sec=hop_sec)
+    runs = _adaptive_speech_runs(rms_db, hop_sec=hop_sec)
+
+    if not runs:
         end = min(duration, max_sec)
-        return ClipWindow(start=0.0, end=end, speech_ratio=0.0, speech_seconds=0.0)
+        return evaluate_window_quality(samples, sr, rms_db, runs, 0.0, end, hop_sec, prefer_sec)
 
-    # If the whole audio is already <= max_sec, trim leading/trailing silence.
     if duration <= max_sec:
-        s0 = max(0.0, speech_segs[0][0] - 0.15)
-        e0 = min(duration, speech_segs[-1][1] + 0.15)
-        if e0 - s0 <= max_sec:
-            sp = _speech_seconds_in_range(speech_segs, s0, e0)
-            dur = max(0.01, e0 - s0)
-            return ClipWindow(start=s0, end=e0, speech_ratio=round(sp / dur, 3), speech_seconds=round(sp, 2))
+        s0 = max(0.0, runs[0][0] - 0.12)
+        e0 = min(duration, runs[-1][1] + 0.12)
+        return evaluate_window_quality(samples, sr, rms_db, runs, s0, e0, hop_sec, prefer_sec)
 
-    # Candidate start points: start of each speech segment (padded slightly before speech)
-    best: ClipWindow | None = None
-    best_score = -1.0
+    candidates: list[tuple[float, float]] = []
 
-    for i, (seg_start, _) in enumerate(speech_segs):
-        win_start = max(0.0, seg_start - 0.12)
-        # Try ending at each subsequent speech segment end within [min_sec, max_sec]
-        candidate_ends: list[float] = []
-        for j in range(i, len(speech_segs)):
-            cand_end = min(duration, speech_segs[j][1] + 0.12)
-            span = cand_end - win_start
+    # Candidate Type A: Unbroken single continuous runs >= min_sec
+    for r0, r1 in runs:
+        run_len = r1 - r0
+        if run_len >= min_sec:
+            if run_len <= max_sec:
+                candidates.append((max(0.0, r0 - 0.1), min(duration, r1 + 0.1)))
+            else:
+                # Slide inside long continuous run in 2s steps, checking prefer_sec and min_sec/max_sec
+                for span in (prefer_sec, max_sec - 1.0, min_sec + 2.0):
+                    span = min(max_sec, max(min_sec, span))
+                    if span > run_len:
+                        continue
+                    t = r0
+                    while t + span <= r1 + 0.05:
+                        candidates.append((max(0.0, t - 0.08), min(duration, t + span + 0.08)))
+                        t += 2.5
+
+    # Candidate Type B: Minimal-pause spans anchored on run boundaries (only 0..2 short gaps)
+    for i, (r0, _) in enumerate(runs):
+        win_start = max(0.0, r0 - 0.1)
+        for j in range(i, min(len(runs), i + 4)):
+            win_end = min(duration, runs[j][1] + 0.1)
+            span = win_end - win_start
             if span > max_sec:
-                # Also consider capping cleanly at win_start + prefer_sec or max_sec
-                if j > i and (speech_segs[j - 1][1] + 0.12 - win_start) < min_sec:
-                    candidate_ends.append(min(duration, win_start + min(max_sec, prefer_sec)))
+                # Also allow trimming right inside run j if min_sec can be satisfied
+                if (runs[j][0] - win_start) < max_sec and (win_end - win_start) > max_sec:
+                    trimmed_end = min(duration, win_start + prefer_sec)
+                    if (trimmed_end - win_start) >= min_sec:
+                        candidates.append((win_start, trimmed_end))
                 break
             if span >= min_sec:
-                candidate_ends.append(cand_end)
+                candidates.append((win_start, win_end))
 
-        if not candidate_ends and (duration - win_start) >= min_sec:
-            candidate_ends.append(min(duration, win_start + prefer_sec))
+    # Fallback if runs are fragmented
+    if not candidates:
+        for i, (r0, _) in enumerate(runs):
+            win_start = max(0.0, r0 - 0.1)
+            win_end = min(duration, win_start + prefer_sec)
+            if win_end - win_start >= min_sec:
+                candidates.append((win_start, win_end))
 
-        for win_end in candidate_ends:
-            span = win_end - win_start
-            if span <= 0:
-                continue
-            sp = _speech_seconds_in_range(speech_segs, win_start, win_end)
-            ratio = sp / span
-            # Prefer high speech ratio and length near prefer_sec
-            length_bonus = 1.0 - abs(span - prefer_sec) / max(max_sec, 1.0) * 0.25
-            score = ratio * 0.8 + length_bonus * 0.2
-            if score > best_score:
-                best_score = score
-                best = ClipWindow(
-                    start=round(win_start, 2),
-                    end=round(win_end, 2),
-                    speech_ratio=round(ratio, 3),
-                    speech_seconds=round(sp, 2),
-                )
+    # Deduplicate close candidates
+    dedup: list[tuple[float, float]] = []
+    seen: set[tuple[int, int]] = set()
+    for a, b in candidates:
+        key = (int(round(a * 2)), int(round(b * 2)))
+        if key not in seen:
+            seen.add(key)
+            dedup.append((a, b))
 
-    if best is None:
-        # Fallback sliding window
-        win_start = max(0.0, speech_segs[0][0] - 0.1)
-        win_end = min(duration, win_start + min(max_sec, prefer_sec))
-        sp = _speech_seconds_in_range(speech_segs, win_start, win_end)
-        dur = max(0.01, win_end - win_start)
-        best = ClipWindow(
-            start=round(win_start, 2),
-            end=round(win_end, 2),
-            speech_ratio=round(sp / dur, 3),
-            speech_seconds=round(sp, 2),
-        )
+    best: ClipWindow | None = None
+    for a, b in dedup[:120]:
+        win = evaluate_window_quality(samples, sr, rms_db, runs, a, b, hop_sec, prefer_sec)
+        if best is None or win.overall_score > best.overall_score:
+            best = win
 
+    assert best is not None
     return best
 
 

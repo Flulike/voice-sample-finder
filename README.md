@@ -1,15 +1,16 @@
 # Voice Sample Finder (for VoiceStudio)
 
-面向 **VoiceStudio**（基于 OmniVoice / VoxCPM2 等本地零样本语音克隆引擎）的参考音色素材检索、**12–24s 智能切片**与台本生成工具。
+面向 **VoiceStudio**（基于 OmniVoice / VoxCPM2 等本地零样本语音克隆引擎）的参考音色素材检索、**10–20s 连续纯干声切片**与台本生成工具。
 
 ## 功能特点
 
-1. **多平台搜索**：支持同时搜索 **Bilibili** 与 **YouTube** 的台词合集、干声素材、声优广播、ボイスサンプル（Voice Sample），并根据语音关键词与时长自动打分排序（自动降权歌曲/MAD/BGM）。
-2. **事务所样本抓取**：支持直接解析声优事务所官网页面（如 Mausu Promotion、I'm Enterprise）内嵌的 `.mp3`/`.wav` 官方样本。
-3. **12–24s 智能语音切片**：
-   - 使用 `ffmpeg silencedetect` 寻找自然停顿边界，挑选语音占比最高的 **12–24s** 连续片段（不会在句子中间硬切，正处于 VoiceStudio 零样本克隆的高质量甜点区间）。
-   - 统一导出为 **单声道 24kHz 16-bit PCM WAV**，并进行 `-16 LUFS` 响度归一化与轻微低切滤波。
-4. **严格对齐的台本生成**：直接对最终切好的 `.wav` 片段运行 `faster-whisper`（保证台本文字与音频 1:1 对应，避免 VoiceStudio 克隆时在句首复读多余词汇），输出 `.txt` 和 `.srt`。
+1. **多平台搜索**：支持同时搜索 **Bilibili** 与 **YouTube** 的声优广播、朗读、独白、无 BGM 语音素材与ボイスサンプル，优先推荐单人、无背景音乐的源音频。
+2. **事务所样本抓取**：支持直接解析声优事务所官网页面内嵌的 `.mp3`/`.wav` 官方样本。
+3. **10–20s 连续纯干声筛选（连续 10s > 拼接 20s）**：
+   - 使用自适应语音能量分段与频谱突变检测，严格优先选取**无剪辑拼接、无长停顿的单段连续发言**。
+   - 内置 **无 BGM 纯净度评估**（微停顿动态范围 + 频段人声集中度）与 **单人声线纯度评估**（基频 F0 稳定性与男女声混入检测），并自动给出质量告警。
+   - 统一导出为 **单声道 24kHz 16-bit PCM WAV**，并进行 `-16 LUFS` 响度归一化与低切滤波。
+4. **严格对齐的台本生成**：直接对最终切好的 `.wav` 片段运行 `faster-whisper`（保证台本文字与音频 1:1 对应），输出 `.txt` 和 `.srt`。
 
 ## 安装与使用
 
@@ -23,14 +24,11 @@ uv sync
 uv run voice-finder ui
 
 # 2. 命令行搜索
-uv run voice-finder search "涼風青葉 高田憂希"
+uv run voice-finder search "高田憂希 ラジオ"
 
-# 3. 命令行直接下载并切出 12-24s + 生成台本
+# 3. 自动搜索并从多个候选中挑选最连续、无BGM的 10-20s 片段
+uv run voice-finder auto "早見沙織 朗読 無BGM" --name "早见沙织"
+
+# 4. 指定链接直接下载并切出 10-20s + 生成台本
 uv run voice-finder fetch "https://www.bilibili.com/video/BV..." --name "凉风青叶"
-
-# 4. 自定义时长区间（例如 15-30s）
-uv run voice-finder fetch "https://www.youtube.com/watch?v=..." --name "雪乃" --min-sec 15 --max-sec 30 --prefer-sec 22
-
-# 5. 自动搜索并处理排名最高的有效候选
-uv run voice-finder auto "雪ノ下雪乃 早見沙織" --name "雪之下雪乃"
 ```

@@ -36,6 +36,14 @@ class ClipWindow:
     end: float
     speech_ratio: float
     speech_seconds: float
+    longest_run_sec: float = 0.0
+    pause_count: int = 0
+    splice_jumps: int = 0
+    continuity_score: float = 0.0
+    dryness_score: float = 0.0
+    single_speaker_score: float = 0.0
+    overall_score: float = 0.0
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def duration(self) -> float:
@@ -44,7 +52,7 @@ class ClipWindow:
 
 @dataclass
 class PreparedClip:
-    label: str  # e.g. "clip_30_75s" or "sweetspot_12s"
+    label: str  # e.g. "clip_10_20s"
     wav_path: str
     txt_path: str
     srt_path: str
@@ -55,6 +63,13 @@ class PreparedClip:
     language: str
     transcript: str
     subtitle_hint: str = ""
+    longest_run_sec: float = 0.0
+    pause_count: int = 0
+    continuity_score: float = 0.0
+    dryness_score: float = 0.0
+    single_speaker_score: float = 0.0
+    overall_score: float = 0.0
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass

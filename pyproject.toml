@@ -1,7 +1,7 @@
 [project]
 name = "voice-sample-finder"
 version = "0.1.0"
-description = "Find, download, slice (12-24s), and transcribe clean voice reference samples for VoiceStudio"
+description = "Find, download, slice (10-20s continuous solo speech), and transcribe clean voice samples for VoiceStudio"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [

@@ -13,7 +13,7 @@ from .searcher import extract_direct_audio_links, search_all
 
 app = typer.Typer(
     name="voice-finder",
-    help="Find, download, slice (12-24s), and transcribe voice samples for VoiceStudio.",
+    help="Find, download, slice (10-20s continuous solo speech), and transcribe voice samples for VoiceStudio.",
     no_args_is_help=True,
 )
 console = Console()
@@ -69,15 +69,15 @@ def fetch(
     url: str = typer.Argument(..., help="YouTube, Bilibili, or direct audio URL"),
     name: str = typer.Option(..., "--name", "-n", help="Output character/voice name"),
     out: Path = typer.Option(DEFAULT_OUTPUT_ROOT, "--out", "-o", help="Output directory"),
-    min_sec: float = typer.Option(12.0, help="Minimum target clip duration in seconds"),
-    max_sec: float = typer.Option(24.0, help="Maximum target clip duration in seconds"),
-    prefer_sec: float = typer.Option(18.0, help="Preferred clip duration in seconds"),
+    min_sec: float = typer.Option(10.0, help="Minimum target clip duration in seconds"),
+    max_sec: float = typer.Option(20.0, help="Maximum target clip duration in seconds"),
+    prefer_sec: float = typer.Option(14.0, help="Preferred clip duration in seconds"),
     lang: Optional[str] = typer.Option("ja", help="Whisper language code (ja, zh, en, or 'auto')"),
     model: str = typer.Option("small", help="Whisper model size: tiny, base, small, medium"),
-    extra_sweetspot: bool = typer.Option(False, help="Also export an extra 8-15s short clip when max_sec > 24"),
+    extra_sweetspot: bool = typer.Option(False, help="Also export an extra 10-15s short clip when max_sec > 22"),
     cookies: Optional[str] = typer.Option(None, help="Browser for cookies if needed (e.g. chrome, safari)"),
 ) -> None:
-    """Download a URL, cut a clean 12-24s speech clip, and generate its transcript."""
+    """Download a URL, cut the cleanest continuous 10-20s solo clip, and generate its transcript."""
     whisper_lang = None if (lang is None or lang.lower() == "auto") else lang
     sample = prepare_from_url(
         url=url,
@@ -94,11 +94,16 @@ def fetch(
     console.print(f"[green]Done![/green] Source: {sample.source_title} ({sample.platform}, raw {sample.raw_duration:.1f}s)")
     for clip in sample.clips:
         console.print(
-            f"\n[bold cyan]{clip.label}[/bold cyan] ({clip.duration:.1f}s, speech {clip.speech_ratio*100:.0f}%)\n"
+            f"\n[bold cyan]{clip.label}[/bold cyan] ({clip.duration:.1f}s | "
+            f"综合分 {clip.overall_score*100:.0f} | 连续 {clip.continuity_score*100:.0f}% "
+            f"(最长连续段 {clip.longest_run_sec:.1f}s, 停顿 {clip.pause_count}次) | "
+            f"无BGM纯净 {clip.dryness_score*100:.0f}% | 单人声线 {clip.single_speaker_score*100:.0f}%)\n"
             f"  WAV: {clip.wav_path}\n"
             f"  TXT: {clip.txt_path}\n"
             f"  台本: {clip.transcript}"
         )
+        for w in clip.warnings:
+            console.print(f"  [yellow]⚠ {w}[/yellow]")
 
 
 @app.command()
@@ -107,13 +112,13 @@ def auto(
     name: Optional[str] = typer.Option(None, "--name", "-n", help="Output folder name"),
     platforms: str = typer.Option("bilibili,youtube", help="Comma-separated: bilibili,youtube"),
     out: Path = typer.Option(DEFAULT_OUTPUT_ROOT, "--out", "-o", help="Output directory"),
-    min_sec: float = typer.Option(12.0, help="Minimum target clip duration"),
-    max_sec: float = typer.Option(24.0, help="Maximum target clip duration"),
-    prefer_sec: float = typer.Option(18.0, help="Preferred clip duration"),
+    min_sec: float = typer.Option(10.0, help="Minimum target clip duration"),
+    max_sec: float = typer.Option(20.0, help="Maximum target clip duration"),
+    prefer_sec: float = typer.Option(14.0, help="Preferred clip duration"),
     lang: Optional[str] = typer.Option("ja", help="Whisper language code"),
     model: str = typer.Option("small", help="Whisper model size"),
 ) -> None:
-    """Search, pick the highest-scoring clean candidate, slice 12-24s, and transcribe."""
+    """Search, evaluate candidates for continuity/dryness/single-speaker, slice 10-20s, and transcribe."""
     plats = tuple(p.strip().lower() for p in platforms.split(",") if p.strip())
     whisper_lang = None if (lang is None or lang.lower() == "auto") else lang
     candidates, sample = auto_find_and_prepare(
@@ -129,12 +134,19 @@ def auto(
     )
     console.print(f"Found {len(candidates)} candidate(s).")
     if not sample:
-        console.print("[red]Could not download/prepare any candidate automatically.[/red]")
+        console.print("[red]Could not download/prepare any valid speech candidate automatically.[/red]")
         raise typer.Exit(1)
     console.print(f"[green]Prepared:[/green] {sample.source_title} -> {sample.output_dir}")
     for clip in sample.clips:
-        console.print(f"  - {clip.label}: {clip.duration:.1f}s | {clip.wav_path}")
-        console.print(f"    台本: {clip.transcript}")
+        console.print(
+            f"  - {clip.label}: {clip.duration:.1f}s | 综合 {clip.overall_score*100:.0f} "
+            f"(连续 {clip.continuity_score*100:.0f}%, 最长段 {clip.longest_run_sec:.1f}s, "
+            f"无BGM {clip.dryness_score*100:.0f}%, 单人 {clip.single_speaker_score*100:.0f}%)\n"
+            f"    WAV: {clip.wav_path}\n"
+            f"    台本: {clip.transcript}"
+        )
+        for w in clip.warnings:
+            console.print(f"    [yellow]⚠ {w}[/yellow]")
 
 
 @app.command()

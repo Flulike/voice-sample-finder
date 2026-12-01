@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import tempfile
 from pathlib import Path
 
 from .audio import (
-    detect_silences,
     download_audio_and_subs,
     export_clean_clip,
     normalize_to_pcm_wav,
@@ -29,16 +29,16 @@ def prepare_from_url(
     url: str,
     name: str,
     output_root: Path = DEFAULT_OUTPUT_ROOT,
-    min_sec: float = 12.0,
-    max_sec: float = 24.0,
-    prefer_sec: float = 18.0,
+    min_sec: float = 10.0,
+    max_sec: float = 20.0,
+    prefer_sec: float = 14.0,
     make_sweetspot: bool = False,
     language: str | None = "ja",
     whisper_model: str = "small",
     sample_rate: int = 24000,
     cookies_from_browser: str | None = None,
 ) -> PreparedSample:
-    """Download URL, extract clean 12-24s speech clip, and transcribe."""
+    """Download URL, extract cleanest continuous 10-20s solo speech clip, and transcribe."""
     slug = slugify(name)
     out_dir = output_root / slug
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -51,17 +51,15 @@ def prepare_from_url(
         )
         full_wav = tmp_dir / "full_pcm.wav"
         raw_dur = normalize_to_pcm_wav(raw_audio, full_wav, sample_rate=sample_rate)
-        silences = detect_silences(full_wav)
 
         main_win = select_best_window(
-            raw_dur,
-            silences,
+            full_wav,
             min_sec=min_sec,
             max_sec=max_sec,
             prefer_sec=prefer_sec,
         )
 
-        notes: list[str] = []
+        notes: list[str] = list(main_win.warnings)
         if raw_dur < min_sec:
             notes.append(
                 f"Source audio is {raw_dur:.1f}s (shorter than {min_sec:.0f}s); kept full trimmed speech."
@@ -69,7 +67,7 @@ def prepare_from_url(
 
         clips: list[PreparedClip] = []
 
-        # 1) Primary target VoiceStudio clip (default 12-24s)
+        # 1) Primary target VoiceStudio clip (default 10-20s continuous dry solo voice)
         main_wav = out_dir / f"{slug}_{range_tag}.wav"
         main_txt = out_dir / f"{slug}_{range_tag}.txt"
         main_srt = out_dir / f"{slug}_{range_tag}.srt"
@@ -96,15 +94,21 @@ def prepare_from_url(
                 language=detected_lang,
                 transcript=plain_text,
                 subtitle_hint=sub_hint,
+                longest_run_sec=main_win.longest_run_sec,
+                pause_count=main_win.pause_count,
+                continuity_score=main_win.continuity_score,
+                dryness_score=main_win.dryness_score,
+                single_speaker_score=main_win.single_speaker_score,
+                overall_score=main_win.overall_score,
+                warnings=main_win.warnings,
             )
         )
 
-        # 2) Optional extra 8-15s short clip when user explicitly requests a longer primary range
-        if make_sweetspot and actual_dur > 24.0:
+        # 2) Optional extra 10-15s continuous clip when user explicitly asks for a longer primary range
+        if make_sweetspot and actual_dur > 22.0:
             sweet_win = select_best_window(
-                raw_dur,
-                silences,
-                min_sec=8.0,
+                full_wav,
+                min_sec=10.0,
                 max_sec=15.0,
                 prefer_sec=12.0,
             )
@@ -133,6 +137,13 @@ def prepare_from_url(
                     language=sw_lang,
                     transcript=sw_plain,
                     subtitle_hint=sw_hint,
+                    longest_run_sec=sweet_win.longest_run_sec,
+                    pause_count=sweet_win.pause_count,
+                    continuity_score=sweet_win.continuity_score,
+                    dryness_score=sweet_win.dryness_score,
+                    single_speaker_score=sweet_win.single_speaker_score,
+                    overall_score=sweet_win.overall_score,
+                    warnings=sweet_win.warnings,
                 )
             )
 
@@ -156,17 +167,17 @@ def auto_find_and_prepare(
     name: str | None = None,
     platforms: tuple[str, ...] = ("bilibili", "youtube"),
     output_root: Path = DEFAULT_OUTPUT_ROOT,
-    min_sec: float = 12.0,
-    max_sec: float = 24.0,
-    prefer_sec: float = 18.0,
+    min_sec: float = 10.0,
+    max_sec: float = 20.0,
+    prefer_sec: float = 14.0,
     language: str | None = "ja",
     whisper_model: str = "small",
+    max_eval: int = 4,
 ) -> tuple[list[SearchResult], PreparedSample | None]:
-    """Search for candidates and prepare the top valid speech match."""
+    """Search candidates, evaluate up to max_eval valid speech sources, and keep the cleanest continuous one."""
     candidates = search_all(query, platforms=platforms, limit_per_platform=8)
     label = name or query
 
-    # Prefer candidates >= min_sec (or unknown duration) with positive speech score
     ordered = sorted(
         candidates,
         key=lambda c: (
@@ -176,21 +187,68 @@ def auto_find_and_prepare(
         reverse=True,
     )
 
-    for cand in ordered[:6]:
-        try:
-            prepared = prepare_from_url(
-                url=cand.url,
-                name=label,
-                output_root=output_root,
-                min_sec=min_sec,
-                max_sec=max_sec,
-                prefer_sec=prefer_sec,
-                language=language,
-                whisper_model=whisper_model,
-            )
-            if prepared.clips and len(prepared.clips[0].transcript.strip()) >= 6:
-                return candidates, prepared
-        except Exception:
-            continue
+    best_sample: PreparedSample | None = None
+    best_score = -1.0
+    evaluated = 0
 
-    return candidates, None
+    with tempfile.TemporaryDirectory(prefix="vf_eval_") as eval_tmp:
+        eval_root = Path(eval_tmp)
+        for idx, cand in enumerate(ordered[:10]):
+            try:
+                sample = prepare_from_url(
+                    url=cand.url,
+                    name=f"cand_{idx}",
+                    output_root=eval_root,
+                    min_sec=min_sec,
+                    max_sec=max_sec,
+                    prefer_sec=prefer_sec,
+                    language=language,
+                    whisper_model=whisper_model,
+                )
+            except Exception:
+                continue
+
+            if not sample.clips:
+                continue
+            c0 = sample.clips[0]
+            if len(c0.transcript.strip()) < 8:
+                continue
+
+            evaluated += 1
+            if c0.overall_score > best_score:
+                best_score = c0.overall_score
+                best_sample = sample
+
+            # Early stop if we found a very clean, continuous single-speaker clip
+            if c0.continuity_score >= 0.85 and c0.dryness_score >= 0.65 and c0.single_speaker_score >= 0.80:
+                break
+            if evaluated >= max_eval:
+                break
+
+        if best_sample is None:
+            return candidates, None
+
+        # Move winning candidate into final output_root/slug
+        slug = slugify(label)
+        final_dir = output_root / slug
+        if final_dir.exists():
+            shutil.rmtree(final_dir)
+        final_dir.mkdir(parents=True, exist_ok=True)
+
+        src_dir = Path(best_sample.output_dir)
+        old_slug = slugify(best_sample.name)
+        for clip in best_sample.clips:
+            for attr in ("wav_path", "txt_path", "srt_path"):
+                src_p = Path(getattr(clip, attr))
+                new_name = src_p.name.replace(old_slug, slug, 1)
+                dst_p = final_dir / new_name
+                shutil.copy2(src_p, dst_p)
+                setattr(clip, attr, str(dst_p))
+
+        best_sample.name = label
+        best_sample.output_dir = str(final_dir)
+        (final_dir / f"{slug}_meta.json").write_text(
+            json.dumps(best_sample.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return candidates, best_sample
