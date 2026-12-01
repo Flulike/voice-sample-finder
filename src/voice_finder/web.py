@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from .audio import parse_timestamp
 from .pipeline import DEFAULT_OUTPUT_ROOT, prepare_from_url
-from .searcher import extract_direct_audio_links, search_all
+from .searcher import extract_direct_audio_links, search_all_with_warnings
 
 app = FastAPI(title="Voice Sample Finder for VoiceStudio")
 
@@ -22,6 +22,7 @@ class SearchRequest(BaseModel):
     platforms: list[str] = ["bilibili", "youtube"]
     limit: int = 8
     expand_keywords: bool = True
+    proxy: str | None = None
 
 
 class FetchRequest(BaseModel):
@@ -35,6 +36,7 @@ class FetchRequest(BaseModel):
     top_k: int | None = None
     language: str | None = "ja"
     whisper_model: str = "small"
+    proxy: str | None = None
 
 
 @app.post("/api/search")
@@ -58,15 +60,16 @@ def api_search(req: SearchRequest) -> dict[str, Any]:
         links = extract_direct_audio_links(q)
         return {"results": [r.to_dict() for r in links]}
 
-    results = search_all(
+    results, warnings = search_all_with_warnings(
         q,
         cv=req.cv.strip(),
         platforms=tuple(req.platforms),
         limit_per_platform=req.limit,
         expand_keywords=req.expand_keywords,
         mode=req.mode,
+        proxy=req.proxy,
     )
-    return {"results": [r.to_dict() for r in results[:24]]}
+    return {"results": [r.to_dict() for r in results[:24]], "warnings": warnings}
 
 
 @app.post("/api/fetch")
@@ -85,6 +88,7 @@ def api_fetch(req: FetchRequest) -> dict[str, Any]:
             top_k=req.top_k,
             language=lang,
             whisper_model=req.whisper_model,
+            proxy=req.proxy,
         )
         return sample.to_dict()
     except Exception as exc:
@@ -171,6 +175,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <label>起始(如 2:30)：<input id="startAt" type="text" placeholder="0:00" style="width:68px;min-width:68px;padding:5px 8px;" /></label>
       <label>结束：<input id="endAt" type="text" placeholder="自动" style="width:68px;min-width:68px;padding:5px 8px;" /></label>
       <label>段数：<input id="topK" type="number" placeholder="自动" min="1" max="8" style="width:58px;padding:5px 8px;" /></label>
+      <label>代理(YouTube)：<input id="proxyUrl" type="text" placeholder="如 http://127.0.0.1:7890" style="width:155px;min-width:155px;padding:5px 8px;" /></label>
       <label>语言：
         <select id="lang" style="padding:5px 8px;">
           <option value="ja" selected>日语 (ja)</option>
@@ -217,6 +222,7 @@ async function doSearch() {
         query: document.getElementById('query').value,
         cv: document.getElementById('cvName').value,
         mode: document.getElementById('searchMode').value,
+        proxy: document.getElementById('proxyUrl').value.trim() || null,
         platforms
       })
     });
@@ -237,7 +243,9 @@ async function doSearch() {
       `;
       box.appendChild(div);
     });
-    st.textContent = `找到 ${data.results.length} 条候选。`;
+    const warnMsg = (data.warnings || []).length ? ` ｜ ⚠ ${data.warnings.join('；')}` : '';
+    st.className = (data.warnings || []).length ? 'status err' : 'status';
+    st.textContent = `找到 ${data.results.length} 条候选。${warnMsg}`;
   } catch (e) {
     st.className = 'status err'; st.textContent = '搜索出错: ' + e;
   } finally { btn.disabled = false; }
@@ -267,6 +275,7 @@ async function doFetch(url, btn, customOpts = null) {
         start: startVal || null,
         end: endVal || null,
         top_k: topKVal ? Number(topKVal) : null,
+        proxy: document.getElementById('proxyUrl').value.trim() || null,
         language: document.getElementById('lang').value
       })
     });

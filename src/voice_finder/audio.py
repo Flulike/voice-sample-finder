@@ -13,7 +13,7 @@ import numpy as np
 from yt_dlp import YoutubeDL
 
 from .models import ClipWindow, SilenceInterval
-from .searcher import DEFAULT_HEADERS
+from .searcher import DEFAULT_HEADERS, resolve_proxy
 
 DIRECT_AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus")
 
@@ -77,14 +77,16 @@ def download_audio_and_subs(
     url: str,
     work_dir: Path,
     cookies_from_browser: str | None = None,
+    proxy: str | None = None,
 ) -> tuple[Path, str, str, list[Path]]:
     """Download best audio from URL (with httpx CDN fallback for Bilibili)."""
     work_dir.mkdir(parents=True, exist_ok=True)
+    eff_proxy = resolve_proxy(proxy)
 
     if is_direct_audio_url(url):
         ext = Path(urlparse(url).path).suffix or ".mp3"
         dest = work_dir / f"source{ext}"
-        with httpx.Client(headers=DEFAULT_HEADERS, timeout=60.0, follow_redirects=True) as client:
+        with httpx.Client(headers=DEFAULT_HEADERS, timeout=60.0, follow_redirects=True, proxy=eff_proxy) as client:
             resp = client.get(url)
             resp.raise_for_status()
             dest.write_bytes(resp.content)
@@ -100,9 +102,12 @@ def download_audio_and_subs(
         "noplaylist": True,
         "writesubtitles": False,
         "writeautomaticsub": False,
+        "socket_timeout": 20,
     }
     if cookies_from_browser:
         ydl_opts["cookiesfrombrowser"] = (cookies_from_browser,)
+    if eff_proxy and ("youtube.com" in url or "youtu.be" in url):
+        ydl_opts["proxy"] = eff_proxy
 
     with YoutubeDL(ydl_opts) as ydl:
         try:

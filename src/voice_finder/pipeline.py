@@ -32,6 +32,7 @@ def _get_or_download_cached_wav(
     output_root: Path,
     sample_rate: int = 24000,
     cookies_from_browser: str | None = None,
+    proxy: str | None = None,
 ) -> tuple[Path, str, str, float, list[Path]]:
     """Cache normalized full PCM WAV by URL so manual re-slicing needs no re-download."""
     cache_dir = output_root / "_cache"
@@ -53,7 +54,7 @@ def _get_or_download_cached_wav(
     with tempfile.TemporaryDirectory(prefix="vf_") as tmp:
         tmp_dir = Path(tmp)
         raw_audio, title, platform, sub_paths = download_audio_and_subs(
-            url, tmp_dir, cookies_from_browser=cookies_from_browser
+            url, tmp_dir, cookies_from_browser=cookies_from_browser, proxy=proxy
         )
         raw_dur = normalize_to_pcm_wav(raw_audio, cached_wav, sample_rate=sample_rate)
         cached_meta.write_text(
@@ -78,6 +79,7 @@ def prepare_from_url(
     start_sec: float | None = None,
     end_sec: float | None = None,
     top_k: int | None = None,
+    proxy: str | None = None,
 ) -> PreparedSample:
     """Download/cache URL, extract 1..K clean continuous 10-20s clips (or exact [start, end]), and transcribe."""
     slug = slugify(name)
@@ -85,7 +87,11 @@ def prepare_from_url(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     full_wav, title, platform, raw_dur, sub_paths = _get_or_download_cached_wav(
-        url, output_root=output_root, sample_rate=sample_rate, cookies_from_browser=cookies_from_browser
+        url,
+        output_root=output_root,
+        sample_rate=sample_rate,
+        cookies_from_browser=cookies_from_browser,
+        proxy=proxy,
     )
 
     is_manual_exact = (

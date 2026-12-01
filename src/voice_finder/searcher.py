@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html as html_lib
+import os
 import re
 from urllib.parse import quote, urljoin
 
@@ -11,18 +12,27 @@ from yt_dlp import YoutubeDL
 from .models import SearchResult
 
 # Simplified Chinese -> Traditional/Japanese Kanji normalization for matching titles across CN/JP.
-_CN_TO_JP_KANJI = str.maketrans({
+_CN_TO_JP_MAP = {
     "忧": "憂", "凉": "涼", "叶": "葉", "织": "織", "见": "見", "爱": "愛",
     "泽": "澤", "樱": "櫻", "铃": "鈴", "惠": "恵", "亚": "亞", "东": "東",
     "绫": "綾", "优": "優", "华": "華", "丽": "麗", "兰": "蘭", "宫": "宮",
     "宝": "寶", "声": "声", "语": "語", "音": "音", "台": "台", "词": "詞",
     "广": "広", "播": "播", "剧": "劇", "风": "風", "云": "雲", "龙": "龍",
-    "剑": "剣", "圣": "聖", "灵": "霊", "梦": "夢", "樱": "桜", "苍": "蒼",
+    "剑": "剣", "圣": "聖", "灵": "霊", "梦": "夢", "苍": "蒼",
     "遥": "遥", "真": "真", "阳": "陽", "阴": "陰", "飞": "飛", "鸟": "鳥",
     "岛": "島", "桥": "橋", "藤": "藤", "佐": "佐", "斋": "斎", "齐": "斉",
     "高": "高", "田": "田", "早": "早", "沙": "沙", "雪": "雪", "乃": "乃",
     "青": "青", "哀": "哀", "灰": "灰", "原": "原", "林": "林", "美": "美",
-})
+}
+_CN_TO_JP_KANJI = str.maketrans(_CN_TO_JP_MAP)
+_JP_TO_CN_KANJI = str.maketrans({v: k for k, v in _CN_TO_JP_MAP.items() if k != v} | {"桜": "樱", "恵": "惠", "沢": "泽"})
+
+
+def resolve_proxy(proxy: str | None = None) -> str | None:
+    p = (proxy or "").strip()
+    if p:
+        return p
+    return os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or None
 
 # High-purity solo character / narration / game-bank sources.
 POSITIVE_KEYWORDS = (
@@ -302,14 +312,19 @@ def search_youtube(
     char_terms: list[str] | None = None,
     cv_terms: list[str] | None = None,
     mode: str = "character",
+    proxy: str | None = None,
 ) -> list[SearchResult]:
     """Search YouTube via yt-dlp flat extraction."""
-    ydl_opts = {
+    ydl_opts: dict = {
         "quiet": True,
         "no_warnings": True,
         "extract_flat": True,
         "skip_download": True,
+        "socket_timeout": 12,
     }
+    eff_proxy = resolve_proxy(proxy)
+    if eff_proxy:
+        ydl_opts["proxy"] = eff_proxy
     results: list[SearchResult] = []
     with YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
@@ -484,22 +499,24 @@ def build_platform_queries(subject: str, cv: str = "", mode: str = "character") 
     """Build platform-tailored queries focusing on clean game/app voice banks & solo readings."""
     base = subject.strip()
     cv_clean = cv.strip()
+    cn_base = base.translate(_JP_TO_CN_KANJI)
+    cn_cv = cv_clean.translate(_JP_TO_CN_KANJI)
     jp_base = base.translate(_CN_TO_JP_KANJI)
     cv_jp = cv_clean.translate(_CN_TO_JP_KANJI)
 
     if mode == "cv" and (cv_clean or base):
-        target = cv_clean or base
+        target_cn = cn_cv or cn_base
         target_jp = cv_jp or jp_base
         return {
-            "bilibili": [f"{target} 事务所 语音样本", f"{target} 朗读 无BGM", f"{target} 个人独白"],
+            "bilibili": [f"{target_cn} 事务所 语音样本", f"{target_cn} 朗读 无BGM", f"{target_cn} 自我介绍"],
             "youtube": [f"{target_jp} ボイスサンプル", f"{target_jp} 朗読", f"{target_jp} 事務所 サンプルボイス"],
         }
 
     bili_queries = [
-        f"{base} 语音包",
-        f"{base} 官方语音",
-        f"{base} 干声",
-        f"{base} 游戏语音",
+        f"{cn_base} 语音包",
+        f"{cn_base} 官方语音",
+        f"{cn_base} 干声",
+        f"{cn_base} 语音",
     ]
     yt_queries = [
         f"{jp_base} ボイス集",
@@ -508,9 +525,74 @@ def build_platform_queries(subject: str, cv: str = "", mode: str = "character") 
         f"{jp_base} ボイス",
     ]
     if cv_clean:
-        bili_queries.append(f"{cv_clean} 事务所 语音样本")
+        bili_queries.append(f"{cn_cv} 事务所 语音样本")
         yt_queries.append(f"{cv_jp} 朗読")
     return {"bilibili": bili_queries, "youtube": yt_queries}
+
+
+def search_all_with_warnings(
+    query: str,
+    cv: str = "",
+    platforms: tuple[str, ...] = ("bilibili", "youtube"),
+    limit_per_platform: int = 8,
+    expand_keywords: bool = True,
+    mode: str = "character",
+    proxy: str | None = None,
+) -> tuple[list[SearchResult], list[str]]:
+    """Search across enabled platforms and return (results, platform_warnings)."""
+    char_terms = _extract_terms(query)
+    cv_terms = _extract_terms(cv)
+    plat_queries = (
+        build_platform_queries(query, cv, mode=mode)
+        if expand_keywords
+        else {"bilibili": [query.translate(_JP_TO_CN_KANJI)], "youtube": [query.translate(_CN_TO_JP_KANJI)]}
+    )
+
+    seen_urls: set[str] = set()
+    bili_results: list[SearchResult] = []
+    yt_results: list[SearchResult] = []
+    warnings: list[str] = []
+    bili_err: str | None = None
+    yt_err: str | None = None
+
+    if "bilibili" in platforms:
+        for q in plat_queries["bilibili"]:
+            try:
+                for r in search_bilibili(q, limit=limit_per_platform, char_terms=char_terms, cv_terms=cv_terms, mode=mode):
+                    if r.url not in seen_urls:
+                        seen_urls.add(r.url)
+                        bili_results.append(r)
+            except Exception as exc:
+                bili_err = str(exc)
+
+    if "youtube" in platforms:
+        for q in plat_queries["youtube"]:
+            try:
+                for r in search_youtube(
+                    q, limit=limit_per_platform, char_terms=char_terms, cv_terms=cv_terms, mode=mode, proxy=proxy
+                ):
+                    if r.url not in seen_urls:
+                        seen_urls.add(r.url)
+                        yt_results.append(r)
+            except Exception as exc:
+                yt_err = str(exc)
+                # Don't repeat slow timeouts 4 times if first YouTube query failed to connect
+                if not yt_results and any(k in yt_err.lower() for k in ("timed out", "connection", "proxy", "errno", "ssl")):
+                    break
+
+    if "youtube" in platforms and yt_err and not yt_results:
+        warnings.append(
+            f"YouTube 搜索失败（如在国内网络，请填写代理如 http://127.0.0.1:7890）：{yt_err[:120]}"
+        )
+    if "bilibili" in platforms and bili_err and not bili_results:
+        warnings.append(f"Bilibili 搜索失败：{bili_err[:120]}")
+
+    bili_results.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
+    yt_results.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
+
+    combined = bili_results + yt_results
+    combined.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
+    return combined, warnings
 
 
 def search_all(
@@ -520,48 +602,10 @@ def search_all(
     limit_per_platform: int = 8,
     expand_keywords: bool = True,
     mode: str = "character",
+    proxy: str | None = None,
 ) -> list[SearchResult]:
-    """Search across enabled platforms, excluding interviews/multi-speaker talks by default."""
-    char_terms = _extract_terms(query)
-    cv_terms = _extract_terms(cv)
-    plat_queries = (
-        build_platform_queries(query, cv, mode=mode)
-        if expand_keywords
-        else {"bilibili": [query], "youtube": [query]}
+    results, _ = search_all_with_warnings(
+        query, cv=cv, platforms=platforms, limit_per_platform=limit_per_platform,
+        expand_keywords=expand_keywords, mode=mode, proxy=proxy,
     )
-
-    seen_urls: set[str] = set()
-    bili_results: list[SearchResult] = []
-    yt_results: list[SearchResult] = []
-
-    if "bilibili" in platforms:
-        for q in plat_queries["bilibili"]:
-            try:
-                for r in search_bilibili(q, limit=limit_per_platform, char_terms=char_terms, cv_terms=cv_terms, mode=mode):
-                    if r.url not in seen_urls:
-                        seen_urls.add(r.url)
-                        bili_results.append(r)
-            except Exception:
-                pass
-
-    if "youtube" in platforms:
-        for q in plat_queries["youtube"]:
-            try:
-                for r in search_youtube(q, limit=limit_per_platform, char_terms=char_terms, cv_terms=cv_terms, mode=mode):
-                    if r.url not in seen_urls:
-                        seen_urls.add(r.url)
-                        yt_results.append(r)
-            except Exception:
-                pass
-
-    # Interleave top results across platforms so one platform never hides the other
-    bili_results.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
-    yt_results.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
-
-    merged: list[SearchResult] = []
-    # Put highest-scoring overall first, but guarantee balanced representation
-    combined = bili_results + yt_results
-    combined.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
-    for r in combined:
-        merged.append(r)
-    return merged
+    return results

@@ -10,7 +10,7 @@ from rich.table import Table
 
 from .audio import parse_timestamp
 from .pipeline import DEFAULT_OUTPUT_ROOT, auto_find_and_prepare, prepare_from_url
-from .searcher import extract_direct_audio_links, search_all
+from .searcher import extract_direct_audio_links, search_all, search_all_with_warnings
 
 app = typer.Typer(
     name="voice-finder",
@@ -34,13 +34,16 @@ def search(
     mode: str = typer.Option("character", "--mode", help="Search mode: 'character' (default) or 'cv'"),
     platforms: str = typer.Option("bilibili,youtube", help="Comma-separated: bilibili,youtube"),
     limit: int = typer.Option(8, help="Max results per platform per query"),
+    proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL for YouTube (e.g. http://127.0.0.1:7890)"),
     raw_query: bool = typer.Option(False, help="Do not expand query with voice keywords"),
 ) -> None:
     """Search Bilibili & YouTube for relevant solo voice-sample candidates."""
     plats = tuple(p.strip().lower() for p in platforms.split(",") if p.strip())
-    results = search_all(
-        query, cv=cv, platforms=plats, limit_per_platform=limit, expand_keywords=not raw_query, mode=mode
+    results, warnings = search_all_with_warnings(
+        query, cv=cv, platforms=plats, limit_per_platform=limit, expand_keywords=not raw_query, mode=mode, proxy=proxy
     )
+    for w in warnings:
+        console.print(f"[yellow]⚠ {w}[/yellow]")
 
     table = Table(title=f"Voice Sample Candidates: {query}")
     table.add_column("#", style="dim", width=3)
