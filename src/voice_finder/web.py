@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
+from .audio import parse_timestamp
 from .pipeline import DEFAULT_OUTPUT_ROOT, prepare_from_url
 from .searcher import extract_direct_audio_links, search_all
 
@@ -29,6 +30,9 @@ class FetchRequest(BaseModel):
     min_sec: float = 10.0
     max_sec: float = 20.0
     prefer_sec: float = 14.0
+    start: str | None = None
+    end: str | None = None
+    top_k: int | None = None
     language: str | None = "ja"
     whisper_model: str = "small"
 
@@ -76,6 +80,9 @@ def api_fetch(req: FetchRequest) -> dict[str, Any]:
             min_sec=req.min_sec,
             max_sec=req.max_sec,
             prefer_sec=req.prefer_sec,
+            start_sec=parse_timestamp(req.start),
+            end_sec=parse_timestamp(req.end),
+            top_k=req.top_k,
             language=lang,
             whisper_model=req.whisper_model,
         )
@@ -160,7 +167,10 @@ HTML_PAGE = """<!DOCTYPE html>
           <option value="cv">声优本人朗读/事务所样本</option>
         </select>
       </label>
-      <label>目标时长：<input id="minSec" type="number" value="10" style="width:68px;padding:5px 8px;" /> – <input id="maxSec" type="number" value="20" style="width:68px;padding:5px 8px;" /> 秒</label>
+      <label>目标时长：<input id="minSec" type="number" value="10" style="width:58px;padding:5px 8px;" /> – <input id="maxSec" type="number" value="20" style="width:58px;padding:5px 8px;" /> 秒</label>
+      <label>起始(如 2:30)：<input id="startAt" type="text" placeholder="0:00" style="width:68px;min-width:68px;padding:5px 8px;" /></label>
+      <label>结束：<input id="endAt" type="text" placeholder="自动" style="width:68px;min-width:68px;padding:5px 8px;" /></label>
+      <label>段数：<input id="topK" type="number" placeholder="自动" min="1" max="8" style="width:58px;padding:5px 8px;" /></label>
       <label>语言：
         <select id="lang" style="padding:5px 8px;">
           <option value="ja" selected>日语 (ja)</option>
@@ -232,31 +242,49 @@ async function doSearch() {
     st.className = 'status err'; st.textContent = '搜索出错: ' + e;
   } finally { btn.disabled = false; }
 }
-async function doFetch(url, btn) {
+function fmtTime(s) {
+  if (!s && s !== 0) return '0:00';
+  const m = Math.floor(s / 60), r = Math.floor(s % 60);
+  return `${m}:${String(r).padStart(2,'0')}`;
+}
+async function doFetch(url, btn, customOpts = null) {
   const st = document.getElementById('searchStatus');
+  const origText = btn.textContent;
   btn.disabled = true; btn.textContent = '下载切片 + 质量评估 + Whisper 转录中...';
-  st.className = 'status'; st.textContent = '正在下载音频、筛选连续单人无BGM片段并生成台本...';
+  st.className = 'status'; st.textContent = '正在处理音频（已缓存源视频无需重复下载）、扫描全片并生成台本...';
   try {
+    const startVal = customOpts ? customOpts.start : document.getElementById('startAt').value.trim();
+    const endVal = customOpts ? customOpts.end : document.getElementById('endAt').value.trim();
+    const topKVal = customOpts ? 1 : document.getElementById('topK').value.trim();
     const res = await fetch('/api/fetch', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({
         url,
-        name: document.getElementById('voiceName').value || document.getElementById('query').value,
+        name: (customOpts && customOpts.name) || document.getElementById('voiceName').value || document.getElementById('query').value,
         min_sec: Number(document.getElementById('minSec').value || 10),
         max_sec: Number(document.getElementById('maxSec').value || 20),
         prefer_sec: Math.round((Number(document.getElementById('minSec').value || 10) + Number(document.getElementById('maxSec').value || 20)) / 2),
+        start: startVal || null,
+        end: endVal || null,
+        top_k: topKVal ? Number(topKVal) : null,
         language: document.getElementById('lang').value
       })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || '制作失败');
-    st.textContent = `制作完成！已保存至 ${data.output_dir}`;
+    st.textContent = `制作完成（共 ${data.clips.length} 段）！已保存至 ${data.output_dir}`;
     await loadLibrary();
   } catch (e) {
     st.className = 'status err'; st.textContent = '制作失败: ' + e.message;
   } finally {
-    btn.disabled = false; btn.textContent = '下载并制作 10-20s 连续纯干声 + 台本';
+    btn.disabled = false; btn.textContent = origText;
   }
+}
+async function doReslice(url, name, idx, btn) {
+  const start = document.getElementById(`re_s_${idx}`).value.trim();
+  const end = document.getElementById(`re_e_${idx}`).value.trim();
+  if (!start) { alert('请填写起始时间，例如 2:35'); return; }
+  await doFetch(url, btn, { url, name, start, end });
 }
 async function loadLibrary() {
   const res = await fetch('/api/library');
@@ -266,15 +294,16 @@ async function loadLibrary() {
   if (!data.items.length) {
     lib.innerHTML = '<div class="meta">暂无已制作的素材。</div>'; return;
   }
-  data.items.forEach(item => {
+  data.items.forEach((item, idx) => {
     const div = document.createElement('div');
     div.className = 'item';
     const clipsHtml = (item.clips || []).map(c => {
       const warnHtml = (c.warnings || []).map(w => `<div class="meta" style="color:#ffd166;">⚠ ${w}</div>`).join('');
-      const qual = `连续性 ${Math.round((c.continuity_score || 0)*100)}% (最长连续段 ${c.longest_run_sec || 0}s, 停顿 ${c.pause_count ?? 0}次) · 无BGM ${Math.round((c.dryness_score || 0)*100)}% · 单人 ${Math.round((c.single_speaker_score || 0)*100)}%`;
+      const f0Txt = c.median_f0_hz ? ` · 基频 ~${Math.round(c.median_f0_hz)}Hz` : '';
+      const qual = `连续性 ${Math.round((c.continuity_score || 0)*100)}% (最长段 ${c.longest_run_sec || 0}s, 停顿 ${c.pause_count ?? 0}次) · 无BGM ${Math.round((c.dryness_score || 0)*100)}% · 单人 ${Math.round((c.single_speaker_score || 0)*100)}%${f0Txt}`;
       return `
-      <div style="margin-top:10px;">
-        <div class="meta"><span class="badge">${c.label}</span> 时长: <strong>${c.duration}s</strong> (${c.start_sec}s–${c.end_sec}s) · ${qual} · 路径: <code>${c.wav_path}</code></div>
+      <div style="margin-top:10px; padding-top:8px; border-top:1px dashed #252b3b;">
+        <div class="meta"><span class="badge">${c.label}</span> 时长: <strong>${c.duration}s</strong> (${fmtTime(c.start_sec)}–${fmtTime(c.end_sec)}) · ${qual} · 路径: <code>${c.wav_path}</code></div>
         ${warnHtml}
         <audio controls src="/api/audio?path=${encodeURIComponent(c.wav_path)}"></audio>
         <div class="transcript">${c.transcript || '(未识别到文本)'}</div>
@@ -284,7 +313,13 @@ async function loadLibrary() {
     }).join('');
     div.innerHTML = `
       <div class="title">${item.name} <span class="badge ${item.platform}">${item.platform}</span></div>
-      <div class="meta">来源: <a href="${item.source_url}" target="_blank">${item.source_title}</a></div>
+      <div class="meta">原片长: ${fmtDur(item.raw_duration)} · 来源: <a href="${item.source_url}" target="_blank">${item.source_title}</a></div>
+      <div class="row" style="margin:8px 0; font-size:12px; color:var(--muted);">
+        <span>✂️ 指定时间段重切（免重新下载）：</span>
+        <input id="re_s_${idx}" type="text" placeholder="起始 如 2:35" style="width:95px;min-width:95px;padding:4px 8px;font-size:12px;" />
+        <input id="re_e_${idx}" type="text" placeholder="结束 如 2:50" style="width:95px;min-width:95px;padding:4px 8px;font-size:12px;" />
+        <button class="secondary" style="padding:5px 12px;font-size:12px;" onclick='doReslice(${JSON.stringify(item.source_url)}, ${JSON.stringify(item.name)}, ${idx}, this)'>重切这段</button>
+      </div>
       ${clipsHtml}
     `;
     lib.appendChild(div);

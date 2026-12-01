@@ -43,6 +43,7 @@ class ClipWindow:
     dryness_score: float = 0.0
     single_speaker_score: float = 0.0
     overall_score: float = 0.0
+    median_f0_hz: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -69,6 +70,7 @@ class PreparedClip:
     dryness_score: float = 0.0
     single_speaker_score: float = 0.0
     overall_score: float = 0.0
+    median_f0_hz: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
 

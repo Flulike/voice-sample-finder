@@ -8,6 +8,7 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
+from .audio import parse_timestamp
 from .pipeline import DEFAULT_OUTPUT_ROOT, auto_find_and_prepare, prepare_from_url
 from .searcher import extract_direct_audio_links, search_all
 
@@ -76,12 +77,15 @@ def fetch(
     min_sec: float = typer.Option(10.0, help="Minimum target clip duration in seconds"),
     max_sec: float = typer.Option(20.0, help="Maximum target clip duration in seconds"),
     prefer_sec: float = typer.Option(14.0, help="Preferred clip duration in seconds"),
+    start: Optional[str] = typer.Option(None, "--start", "-s", help="Start timestamp (e.g. '2:35' or '155')"),
+    end: Optional[str] = typer.Option(None, "--end", "-e", help="End timestamp (e.g. '2:50' or '170')"),
+    candidates: Optional[int] = typer.Option(None, "--candidates", "-k", help="Number of diverse clips (default: 3 for >=60s videos)"),
     lang: Optional[str] = typer.Option("ja", help="Whisper language code (ja, zh, en, or 'auto')"),
     model: str = typer.Option("small", help="Whisper model size: tiny, base, small, medium"),
     extra_sweetspot: bool = typer.Option(False, help="Also export an extra 10-15s short clip when max_sec > 22"),
     cookies: Optional[str] = typer.Option(None, help="Browser for cookies if needed (e.g. chrome, safari)"),
 ) -> None:
-    """Download a URL, cut the cleanest continuous 10-20s solo clip, and generate its transcript."""
+    """Download a URL, cut cleanest continuous 10-20s clips (or exact --start/--end), and transcribe."""
     whisper_lang = None if (lang is None or lang.lower() == "auto") else lang
     sample = prepare_from_url(
         url=url,
@@ -94,11 +98,15 @@ def fetch(
         language=whisper_lang,
         whisper_model=model,
         cookies_from_browser=cookies,
+        start_sec=parse_timestamp(start),
+        end_sec=parse_timestamp(end),
+        top_k=candidates,
     )
     console.print(f"[green]Done![/green] Source: {sample.source_title} ({sample.platform}, raw {sample.raw_duration:.1f}s)")
     for clip in sample.clips:
+        f0_txt = f" | 基频 ~{clip.median_f0_hz:.0f}Hz" if clip.median_f0_hz else ""
         console.print(
-            f"\n[bold cyan]{clip.label}[/bold cyan] ({clip.duration:.1f}s | "
+            f"\n[bold cyan]{clip.label}[/bold cyan] ({clip.duration:.1f}s [{clip.start_sec:.1f}s–{clip.end_sec:.1f}s]{f0_txt} | "
             f"综合分 {clip.overall_score*100:.0f} | 连续 {clip.continuity_score*100:.0f}% "
             f"(最长连续段 {clip.longest_run_sec:.1f}s, 停顿 {clip.pause_count}次) | "
             f"无BGM纯净 {clip.dryness_score*100:.0f}% | 单人声线 {clip.single_speaker_score*100:.0f}%)\n"

@@ -31,6 +31,29 @@ def is_direct_audio_url(url: str) -> bool:
     return path.endswith(DIRECT_AUDIO_EXTS)
 
 
+def parse_timestamp(raw: str | float | int | None) -> float | None:
+    """Parse seconds or 'mm:ss' / 'hh:mm:ss' timestamp string into float seconds."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return max(0.0, float(raw))
+    s = str(raw).strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"无效时间格式: {raw!r}（请用秒数如 155 或 mm:ss 如 2:35）") from exc
+    if len(nums) == 1:
+        return max(0.0, nums[0])
+    if len(nums) == 2:
+        return max(0.0, nums[0] * 60.0 + nums[1])
+    if len(nums) == 3:
+        return max(0.0, nums[0] * 3600.0 + nums[1] * 60.0 + nums[2])
+    raise ValueError(f"无效时间格式: {raw!r}")
+
+
 def get_wav_duration(wav_path: Path) -> float:
     with wave.open(str(wav_path), "rb") as wf:
         frames = wf.getnframes()
@@ -400,6 +423,7 @@ def evaluate_window_quality(
             f0s.append(f0)
 
     single_speaker_score = 0.85
+    median_f0 = 0.0
     warnings: list[str] = []
     if len(f0s) >= 8:
         arr = np.array(f0s, dtype=np.float32)
@@ -407,6 +431,7 @@ def evaluate_window_quality(
         high_female_ratio = float(np.mean(arr > 205.0))
         q25, q75 = np.percentile(arr, [25, 75])
         med = float(np.median(arr))
+        median_f0 = round(med, 1)
         iqr_rel = float((q75 - q25) / max(med, 1.0))
         # Bimodal male + female voices in same clip
         mixed_gender_penalty = 0.65 if (low_male_ratio > 0.18 and high_female_ratio > 0.25) else 0.0
@@ -448,19 +473,24 @@ def evaluate_window_quality(
         dryness_score=round(dryness_score, 3),
         single_speaker_score=round(single_speaker_score, 3),
         overall_score=round(float(overall), 3),
+        median_f0_hz=median_f0,
         warnings=warnings,
     )
 
 
-def select_best_window(
+def select_top_windows(
     wav_path: Path,
     min_sec: float = 10.0,
     max_sec: float = 20.0,
     prefer_sec: float = 14.0,
-) -> ClipWindow:
-    """Pick the cleanest, most continuous single-speaker speech window within [min_sec, max_sec].
+    top_k: int = 1,
+    min_separation_sec: float = 18.0,
+    clip_start: float | None = None,
+    clip_end: float | None = None,
+) -> list[ClipWindow]:
+    """Select up to top_k diverse, non-overlapping clean windows across the entire audio.
 
-    Prioritizes continuous uninterrupted speech (e.g. continuous 10s >> stitched 20s).
+    Supports optional [clip_start, clip_end] bounds (e.g. skipping an intro where another character speaks).
     """
     samples, sr = load_pcm_wav(wav_path)
     duration = len(samples) / float(sr) if sr else 0.0
@@ -468,59 +498,75 @@ def select_best_window(
     rms_db = _frame_rms_db(samples, sr, hop_sec=hop_sec)
     runs = _adaptive_speech_runs(rms_db, hop_sec=hop_sec)
 
-    if not runs:
-        end = min(duration, max_sec)
-        return evaluate_window_quality(samples, sr, rms_db, runs, 0.0, end, hop_sec, prefer_sec)
+    bound_start = max(0.0, clip_start) if clip_start is not None else 0.0
+    bound_end = min(duration, clip_end) if clip_end is not None else duration
+    if bound_end <= bound_start + 1.0:
+        bound_start, bound_end = 0.0, duration
 
-    if duration <= max_sec:
-        s0 = max(0.0, runs[0][0] - 0.12)
-        e0 = min(duration, runs[-1][1] + 0.12)
-        return evaluate_window_quality(samples, sr, rms_db, runs, s0, e0, hop_sec, prefer_sec)
+    # If user explicitly specified a tight [clip_start, clip_end] range <= max_sec + 3s, honor it directly.
+    if clip_start is not None and clip_end is not None and (bound_end - bound_start) <= max_sec + 3.0:
+        return [
+            evaluate_window_quality(
+                samples, sr, rms_db, runs, bound_start, bound_end, hop_sec, prefer_sec
+            )
+        ]
+
+    # Restrict speech runs to [bound_start, bound_end]
+    bounded_runs: list[tuple[float, float]] = []
+    for r0, r1 in runs:
+        ov0, ov1 = max(bound_start, r0), min(bound_end, r1)
+        if ov1 - ov0 >= 0.8:
+            bounded_runs.append((ov0, ov1))
+
+    if not bounded_runs:
+        end = min(bound_end, bound_start + max_sec)
+        return [evaluate_window_quality(samples, sr, rms_db, runs, bound_start, end, hop_sec, prefer_sec)]
+
+    if (bound_end - bound_start) <= max_sec:
+        s0 = max(bound_start, bounded_runs[0][0] - 0.12)
+        e0 = min(bound_end, bounded_runs[-1][1] + 0.12)
+        return [evaluate_window_quality(samples, sr, rms_db, runs, s0, e0, hop_sec, prefer_sec)]
 
     candidates: list[tuple[float, float]] = []
 
     # Candidate Type A: Unbroken single continuous runs >= min_sec
-    for r0, r1 in runs:
+    for r0, r1 in bounded_runs:
         run_len = r1 - r0
         if run_len >= min_sec:
             if run_len <= max_sec:
-                candidates.append((max(0.0, r0 - 0.1), min(duration, r1 + 0.1)))
+                candidates.append((max(bound_start, r0 - 0.1), min(bound_end, r1 + 0.1)))
             else:
-                # Slide inside long continuous run in 2s steps, checking prefer_sec and min_sec/max_sec
                 for span in (prefer_sec, max_sec - 1.0, min_sec + 2.0):
                     span = min(max_sec, max(min_sec, span))
                     if span > run_len:
                         continue
                     t = r0
                     while t + span <= r1 + 0.05:
-                        candidates.append((max(0.0, t - 0.08), min(duration, t + span + 0.08)))
+                        candidates.append((max(bound_start, t - 0.08), min(bound_end, t + span + 0.08)))
                         t += 2.5
 
-    # Candidate Type B: Minimal-pause spans anchored on run boundaries (only 0..2 short gaps)
-    for i, (r0, _) in enumerate(runs):
-        win_start = max(0.0, r0 - 0.1)
-        for j in range(i, min(len(runs), i + 4)):
-            win_end = min(duration, runs[j][1] + 0.1)
+    # Candidate Type B: Minimal-pause spans anchored on run boundaries
+    for i, (r0, _) in enumerate(bounded_runs):
+        win_start = max(bound_start, r0 - 0.1)
+        for j in range(i, min(len(bounded_runs), i + 4)):
+            win_end = min(bound_end, bounded_runs[j][1] + 0.1)
             span = win_end - win_start
             if span > max_sec:
-                # Also allow trimming right inside run j if min_sec can be satisfied
-                if (runs[j][0] - win_start) < max_sec and (win_end - win_start) > max_sec:
-                    trimmed_end = min(duration, win_start + prefer_sec)
+                if (bounded_runs[j][0] - win_start) < max_sec and (win_end - win_start) > max_sec:
+                    trimmed_end = min(bound_end, win_start + prefer_sec)
                     if (trimmed_end - win_start) >= min_sec:
                         candidates.append((win_start, trimmed_end))
                 break
             if span >= min_sec:
                 candidates.append((win_start, win_end))
 
-    # Fallback if runs are fragmented
     if not candidates:
-        for i, (r0, _) in enumerate(runs):
-            win_start = max(0.0, r0 - 0.1)
-            win_end = min(duration, win_start + prefer_sec)
+        for r0, _ in bounded_runs:
+            win_start = max(bound_start, r0 - 0.1)
+            win_end = min(bound_end, win_start + prefer_sec)
             if win_end - win_start >= min_sec:
                 candidates.append((win_start, win_end))
 
-    # Deduplicate close candidates
     dedup: list[tuple[float, float]] = []
     seen: set[tuple[int, int]] = set()
     for a, b in candidates:
@@ -529,14 +575,47 @@ def select_best_window(
             seen.add(key)
             dedup.append((a, b))
 
-    best: ClipWindow | None = None
-    for a, b in dedup[:120]:
-        win = evaluate_window_quality(samples, sr, rms_db, runs, a, b, hop_sec, prefer_sec)
-        if best is None or win.overall_score > best.overall_score:
-            best = win
+    # Sample evenly across the entire timeline so late segments are never truncated!
+    if len(dedup) > 360:
+        indices = np.linspace(0, len(dedup) - 1, 360, dtype=int)
+        dedup = [dedup[int(idx)] for idx in indices]
 
-    assert best is not None
-    return best
+    evaluated = [
+        evaluate_window_quality(samples, sr, rms_db, runs, a, b, hop_sec, prefer_sec)
+        for a, b in dedup
+    ]
+    evaluated.sort(key=lambda w: w.overall_score, reverse=True)
+
+    if not evaluated:
+        end = min(bound_end, bound_start + max_sec)
+        return [evaluate_window_quality(samples, sr, rms_db, runs, bound_start, end, hop_sec, prefer_sec)]
+
+    chosen: list[ClipWindow] = []
+    for w in evaluated:
+        # Enforce non-overlapping + time spread so candidates cover different parts of long videos
+        if all((w.end + min_separation_sec <= c.start) or (w.start >= c.end + min_separation_sec) for c in chosen):
+            chosen.append(w)
+            if len(chosen) >= top_k:
+                break
+
+    if len(chosen) < top_k:
+        for w in evaluated:
+            if all((w.end <= c.start) or (w.start >= c.end) for c in chosen):
+                chosen.append(w)
+                if len(chosen) >= top_k:
+                    break
+
+    return chosen
+
+
+def select_best_window(
+    wav_path: Path,
+    min_sec: float = 10.0,
+    max_sec: float = 20.0,
+    prefer_sec: float = 14.0,
+) -> ClipWindow:
+    """Pick the single cleanest, most continuous speech window within [min_sec, max_sec]."""
+    return select_top_windows(wav_path, min_sec=min_sec, max_sec=max_sec, prefer_sec=prefer_sec, top_k=1)[0]
 
 
 def export_clean_clip(

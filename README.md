@@ -29,6 +29,9 @@ uv run voice-finder search "灰原哀" --cv "林原めぐみ"
 # 3. 自动搜索并从多个候选中挑选最连续、无BGM的 10-20s 片段
 uv run voice-finder auto "雪ノ下雪乃" --cv "早見沙織" --name "雪之下雪乃"
 
-# 4. 指定链接直接下载并切出 10-20s + 生成台本
-uv run voice-finder fetch "https://www.bilibili.com/video/BV..." --name "凉风青叶"
+# 4. 指定链接直接下载并切出 10-20s（超过 60s 的长视频自动挑出 3 段不同位置候选）
+uv run voice-finder fetch "https://www.bilibili.com/video/BV..." --name "灰原哀"
+
+# 5. 长视频跳过开头或指定精确时间段（如只要 2:35-2:50 这一段，且有本地缓存免重下）
+uv run voice-finder fetch "https://www.bilibili.com/video/BV..." --name "灰原哀" --start 2:35 --end 2:50
 ```
