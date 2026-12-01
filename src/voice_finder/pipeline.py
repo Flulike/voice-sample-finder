@@ -64,6 +64,23 @@ def _get_or_download_cached_wav(
         return cached_wav, title, platform, raw_dur, sub_paths
 
 
+def _resolve_output_dir(output_root: Path, name: str, url: str) -> tuple[str, Path]:
+    """Keep different source URLs in separate folders even if the user leaves the same save name."""
+    base_slug = slugify(name)
+    candidate = output_root / base_slug
+    meta_file = candidate / f"{base_slug}_meta.json"
+    if meta_file.is_file():
+        try:
+            existing_url = json.loads(meta_file.read_text(encoding="utf-8")).get("source_url", "")
+            if existing_url and existing_url != url:
+                url_tag = hashlib.sha1(url.encode("utf-8")).hexdigest()[:6]
+                slug = f"{base_slug}_{url_tag}"
+                return slug, output_root / slug
+        except Exception:
+            pass
+    return base_slug, candidate
+
+
 def prepare_from_url(
     url: str,
     name: str,
@@ -82,8 +99,7 @@ def prepare_from_url(
     proxy: str | None = None,
 ) -> PreparedSample:
     """Download/cache URL, extract 1..K clean continuous 10-20s clips (or exact [start, end]), and transcribe."""
-    slug = slugify(name)
-    out_dir = output_root / slug
+    slug, out_dir = _resolve_output_dir(output_root, name, url)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     full_wav, title, platform, raw_dur, sub_paths = _get_or_download_cached_wav(

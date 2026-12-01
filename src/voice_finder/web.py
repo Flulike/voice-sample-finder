@@ -99,21 +99,44 @@ def api_fetch(req: FetchRequest) -> dict[str, Any]:
 def api_library() -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     if DEFAULT_OUTPUT_ROOT.exists():
-        for meta_file in sorted(DEFAULT_OUTPUT_ROOT.glob("*/*_meta.json"), reverse=True):
+        meta_files = sorted(
+            DEFAULT_OUTPUT_ROOT.glob("*/*_meta.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for meta_file in meta_files:
             try:
-                items.append(json.loads(meta_file.read_text(encoding="utf-8")))
+                data = json.loads(meta_file.read_text(encoding="utf-8"))
+                data["updated_at"] = meta_file.stat().st_mtime
+                items.append(data)
             except Exception:
                 continue
     return {"items": items, "output_root": str(DEFAULT_OUTPUT_ROOT)}
+
+
+@app.delete("/api/library")
+def api_delete_library_item(output_dir: str) -> dict[str, Any]:
+    import shutil
+    p = Path(output_dir).resolve()
+    root = DEFAULT_OUTPUT_ROOT.resolve()
+    if p == root or not p.is_relative_to(root) or not p.is_dir():
+        raise HTTPException(status_code=404, detail="Directory not found")
+    shutil.rmtree(p)
+    return {"deleted": str(p)}
 
 
 @app.get("/api/audio")
 def api_audio(path: str) -> FileResponse:
     p = Path(path).resolve()
     root = DEFAULT_OUTPUT_ROOT.resolve()
-    if not str(p).startswith(str(root)) or not p.is_file():
+    if not p.is_relative_to(root) or not p.is_file():
         raise HTTPException(status_code=404, detail="Audio file not found")
-    return FileResponse(p, media_type="audio/wav", filename=p.name)
+    return FileResponse(
+        p,
+        media_type="audio/wav",
+        filename=p.name,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -295,8 +318,12 @@ async function doReslice(url, name, idx, btn) {
   if (!start) { alert('请填写起始时间，例如 2:35'); return; }
   await doFetch(url, btn, { url, name, start, end });
 }
+async function doDelete(outputDir) {
+  await fetch(`/api/library?output_dir=${encodeURIComponent(outputDir)}`, { method: 'DELETE' });
+  await loadLibrary();
+}
 async function loadLibrary() {
-  const res = await fetch('/api/library');
+  const res = await fetch(`/api/library?t=${Date.now()}`, { cache: 'no-store' });
   const data = await res.json();
   const lib = document.getElementById('library');
   lib.innerHTML = '';
@@ -306,6 +333,7 @@ async function loadLibrary() {
   data.items.forEach((item, idx) => {
     const div = document.createElement('div');
     div.className = 'item';
+    const ver = encodeURIComponent(String(item.updated_at || Date.now()));
     const clipsHtml = (item.clips || []).map(c => {
       const warnHtml = (c.warnings || []).map(w => `<div class="meta" style="color:#ffd166;">⚠ ${w}</div>`).join('');
       const f0Txt = c.median_f0_hz ? ` · 基频 ~${Math.round(c.median_f0_hz)}Hz` : '';
@@ -314,14 +342,17 @@ async function loadLibrary() {
       <div style="margin-top:10px; padding-top:8px; border-top:1px dashed #252b3b;">
         <div class="meta"><span class="badge">${c.label}</span> 时长: <strong>${c.duration}s</strong> (${fmtTime(c.start_sec)}–${fmtTime(c.end_sec)}) · ${qual} · 路径: <code>${c.wav_path}</code></div>
         ${warnHtml}
-        <audio controls src="/api/audio?path=${encodeURIComponent(c.wav_path)}"></audio>
+        <audio controls src="/api/audio?path=${encodeURIComponent(c.wav_path)}&v=${ver}"></audio>
         <div class="transcript">${c.transcript || '(未识别到文本)'}</div>
         <button class="secondary" onclick='navigator.clipboard.writeText(${JSON.stringify(c.transcript || "")})'>复制台本</button>
       </div>
     `;
     }).join('');
     div.innerHTML = `
-      <div class="title">${item.name} <span class="badge ${item.platform}">${item.platform}</span></div>
+      <div class="row" style="justify-content:space-between;">
+        <div class="title">${item.name} <span class="badge ${item.platform}">${item.platform}</span></div>
+        <button class="secondary" style="padding:4px 10px;font-size:12px;" onclick='doDelete(${JSON.stringify(item.output_dir)})'>删除</button>
+      </div>
       <div class="meta">原片长: ${fmtDur(item.raw_duration)} · 来源: <a href="${item.source_url}" target="_blank">${item.source_title}</a></div>
       <div class="row" style="margin:8px 0; font-size:12px; color:var(--muted);">
         <span>✂️ 指定时间段重切（免重新下载）：</span>
