@@ -17,6 +17,7 @@ app = FastAPI(title="Voice Sample Finder for VoiceStudio")
 class SearchRequest(BaseModel):
     query: str
     cv: str = ""
+    mode: str = "character"
     platforms: list[str] = ["bilibili", "youtube"]
     limit: int = 8
     expand_keywords: bool = True
@@ -59,6 +60,7 @@ def api_search(req: SearchRequest) -> dict[str, Any]:
         platforms=tuple(req.platforms),
         limit_per_platform=req.limit,
         expand_keywords=req.expand_keywords,
+        mode=req.mode,
     )
     return {"results": [r.to_dict() for r in results[:24]]}
 
@@ -152,6 +154,12 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="row" style="font-size:13px; color:var(--muted);">
       <label><input type="checkbox" id="platBili" checked /> Bilibili</label>
       <label><input type="checkbox" id="platYt" checked /> YouTube</label>
+      <label>模式：
+        <select id="searchMode" style="padding:5px 8px;">
+          <option value="character" selected>角色纯语音优先（屏蔽访谈/多角色串场）</option>
+          <option value="cv">声优本人朗读/事务所样本</option>
+        </select>
+      </label>
       <label>目标时长：<input id="minSec" type="number" value="10" style="width:68px;padding:5px 8px;" /> – <input id="maxSec" type="number" value="20" style="width:68px;padding:5px 8px;" /> 秒</label>
       <label>语言：
         <select id="lang" style="padding:5px 8px;">
@@ -198,6 +206,7 @@ async function doSearch() {
       body: JSON.stringify({
         query: document.getElementById('query').value,
         cv: document.getElementById('cvName').value,
+        mode: document.getElementById('searchMode').value,
         platforms
       })
     });

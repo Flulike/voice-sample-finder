@@ -30,13 +30,16 @@ def _fmt_dur(sec: float | None) -> str:
 def search(
     query: str = typer.Argument(..., help="Character name (or query), e.g. '灰原哀' or '涼風青葉'"),
     cv: str = typer.Option("", "--cv", help="Optional CV / voice actor name, e.g. '林原めぐみ'"),
+    mode: str = typer.Option("character", "--mode", help="Search mode: 'character' (default) or 'cv'"),
     platforms: str = typer.Option("bilibili,youtube", help="Comma-separated: bilibili,youtube"),
     limit: int = typer.Option(8, help="Max results per platform per query"),
     raw_query: bool = typer.Option(False, help="Do not expand query with voice keywords"),
 ) -> None:
-    """Search Bilibili & YouTube for relevant voice-sample candidates."""
+    """Search Bilibili & YouTube for relevant solo voice-sample candidates."""
     plats = tuple(p.strip().lower() for p in platforms.split(",") if p.strip())
-    results = search_all(query, cv=cv, platforms=plats, limit_per_platform=limit, expand_keywords=not raw_query)
+    results = search_all(
+        query, cv=cv, platforms=plats, limit_per_platform=limit, expand_keywords=not raw_query, mode=mode
+    )
 
     table = Table(title=f"Voice Sample Candidates: {query}")
     table.add_column("#", style="dim", width=3)

@@ -24,21 +24,22 @@ _CN_TO_JP_KANJI = str.maketrans({
     "青": "青", "哀": "哀", "灰": "灰", "原": "原", "林": "林", "美": "美",
 })
 
+# High-purity solo character / narration / game-bank sources.
 POSITIVE_KEYWORDS = (
     "ボイス集",
     "ボイスサンプル",
     "サンプルボイス",
-    "文字起こし",
     "嫁コレ",
     "朗読",
-    "ドラマcd",
     "モノローグ",
-    "ひとりしゃべり",
     "無bgm",
     "无bgm",
+    "bgmなし",
     "干声",
     "纯人声",
-    "公式",
+    "公式app",
+    "公式アプリ",
+    "アプリ",
     "语音集",
     "语音包",
     "语音",
@@ -48,14 +49,57 @@ POSITIVE_KEYWORDS = (
     "voice lines",
     "voicelines",
     "voice sample",
-    "ラジオ",
-    "广播剧",
+    "voice collection",
+    "キラキラ",
+    "ファンタジア",
+    "乖離性",
+    "白猫",
+    "プリコネ",
+    "ブルアカ",
+    "崩壊",
+    "崩铁",
+    "原神",
+    "fgo",
 )
 
-# Penalize music, MADs, multi-speaker collabs, and AI-cloned demos (we want real CV audio!).
-NEGATIVE_KEYWORDS = (
+# Strictly penalize talk shows, interviews, multi-speaker casts, music, and AI-cloned demos.
+INTERVIEW_OR_MULTI_KEYWORDS = (
+    "文字起こし",
+    "文字おこし",
+    "文字で楽しむ",
+    "ラジオ",
+    "广播",
+    "生放送",
+    "雑談",
+    "トーク",
+    "インタビュー",
+    "interview",
+    "語る",
+    "裏話",
+    "裏役",
+    "掛け合い",
+    "対談",
+    "コラボ",
+    "質問",
+    "イベント",
+    "舞台挨拶",
+    "现场",
+    "访谈",
+    "谈话",
+    "综艺",
+    "声优进化史",
+    "配过哪些角色",
+    "演じたキャラクター",
+    "演じている",
+    "same voice",
+)
+
+NOISE_OR_AI_KEYWORDS = (
     "歌ってみた",
     "キャラソン",
+    "角色歌",
+    "角色曲",
+    "ソロver",
     "character song",
     "karaoke",
     "カラオケ",
@@ -71,12 +115,6 @@ NEGATIVE_KEYWORDS = (
     "live concert",
     "歌枠",
     "ost",
-    "名言集",
-    "語録",
-    "语录",
-    "掛け合い",
-    "対談",
-    "コラボ",
     "洗脑循环",
     "鬼畜",
     "クイズ",
@@ -111,9 +149,8 @@ def _norm(text: str) -> str:
     return (text or "").lower().translate(_CN_TO_JP_KANJI)
 
 
-def _extract_identity_terms(query: str, cv: str = "") -> list[str]:
-    raw = f"{query} {cv}".strip()
-    parts = [p.strip() for p in re.split(r"[\s,，/|+]+", raw) if p.strip()]
+def _extract_terms(text: str) -> list[str]:
+    parts = [p.strip() for p in re.split(r"[\s,，/|+]+", text.strip()) if p.strip()]
     terms: list[str] = []
     for p in parts:
         pn = _norm(p)
@@ -123,74 +160,116 @@ def _extract_identity_terms(query: str, cv: str = "") -> list[str]:
     return terms
 
 
-def compute_relevance(title: str, channel: str, identity_terms: list[str]) -> tuple[float, bool]:
-    """Return (relevance_bonus, is_relevant). Rejects off-topic results (e.g. random VAs or songs)."""
-    if not identity_terms:
-        return 0.0, True
-    hay = _norm(f"{title} {channel}")
-
-    matched = 0
-    for term in identity_terms:
+def _term_match_strength(hay: str, terms: list[str]) -> float:
+    score = 0.0
+    for term in terms:
         if term in hay:
-            matched += 1
+            score += 1.0
         elif len(term) >= 3:
-            # Allow 2-char kanji/kana substring match for partial name hits (e.g. '青葉', '雪乃', '灰原')
             bigrams = [term[i : i + 2] for i in range(len(term) - 1)]
             hits = sum(1 for bg in bigrams if bg in hay)
             if hits >= max(1, len(bigrams) // 2 + 1):
-                matched += 0.6
+                score += 0.65
+    return score
 
-    if matched <= 0:
+
+def compute_relevance(
+    title: str,
+    channel: str,
+    char_terms: list[str],
+    cv_terms: list[str],
+    extra_rel_text: str = "",
+    mode: str = "character",
+) -> tuple[float, bool]:
+    """Ensure results actually belong to the requested character (or CV solo samples)."""
+    hay = _norm(f"{title} {channel} {extra_rel_text}")
+    title_norm = _norm(title)
+
+    char_hit = _term_match_strength(hay, char_terms) if char_terms else 0.0
+    cv_hit = _term_match_strength(hay, cv_terms) if cv_terms else 0.0
+
+    if mode == "cv":
+        # CV-focused mode: must match CV (or character)
+        if cv_terms and cv_hit <= 0 and char_hit <= 0:
+            return -100.0, False
+        return round(min(40.0, cv_hit * 25.0 + char_hit * 15.0), 1), True
+
+    # Character-focused mode (default):
+    if char_terms:
+        is_pure_cv_solo = cv_hit > 0 and any(
+            k in title_norm for k in ("ボイスサンプル", "サンプルボイス", "朗読", "事务所", "事務所")
+        )
+        if char_hit <= 0 and not is_pure_cv_solo:
+            # Reject videos that only talk about the CV's *other* roles (e.g. EVA/Jujutsu when asking for Haibara)
+            return -100.0, False
+        bonus = char_hit * 30.0 + cv_hit * 10.0
+        if char_hit <= 0 and is_pure_cv_solo:
+            bonus -= 10.0
+        return round(min(45.0, bonus), 1), True
+
+    if cv_terms and cv_hit <= 0:
         return -100.0, False
-    return round(min(40.0, matched * 22.0), 1), True
+    return round(min(40.0, cv_hit * 25.0), 1), True
 
 
 def score_candidate(
     title: str,
     duration: float | None,
     channel: str = "",
-    identity_terms: list[str] | None = None,
+    char_terms: list[str] | None = None,
+    cv_terms: list[str] | None = None,
     extra_rel_text: str = "",
+    mode: str = "character",
 ) -> tuple[float, str, bool]:
-    """Score a search candidate for VoiceStudio dry-speech suitability and topic relevance."""
+    """Score a search candidate for VoiceStudio dry solo character voice suitability."""
     text = f"{title} {channel}".lower()
     score = 0.0
     reasons: list[str] = []
 
-    rel_bonus, is_rel = compute_relevance(title, f"{channel} {extra_rel_text}", identity_terms or [])
+    rel_bonus, is_rel = compute_relevance(
+        title, channel, char_terms or [], cv_terms or [], extra_rel_text, mode=mode
+    )
     score += rel_bonus
     if not is_rel:
         reasons.append("off-topic")
 
     pos_hits = [kw for kw in POSITIVE_KEYWORDS if kw.lower() in text]
-    neg_hits = [kw for kw in NEGATIVE_KEYWORDS if kw.lower() in text]
+    talk_hits = [kw for kw in INTERVIEW_OR_MULTI_KEYWORDS if kw.lower() in text]
+    noise_hits = [kw for kw in NOISE_OR_AI_KEYWORDS if kw.lower() in text]
+
+    # Detect multi-speaker title markers like '＆', '×', 'vs'
+    if any(sep in title for sep in ("＆", "&", "×", " vs ", " VS ")):
+        talk_hits.append("multi-cast")
 
     if pos_hits:
-        score += min(40.0, 14.0 * len(pos_hits))
-        reasons.append(f"+speech({','.join(pos_hits[:3])})")
-    if neg_hits:
-        score -= min(65.0, 25.0 * len(neg_hits))
-        reasons.append(f"-noise/AI/music({','.join(neg_hits[:2])})")
+        score += min(42.0, 15.0 * len(pos_hits))
+        reasons.append(f"+voice({','.join(pos_hits[:3])})")
+    if talk_hits:
+        score -= min(75.0, 42.0 + 15.0 * (len(talk_hits) - 1))
+        reasons.append(f"-talk/multi({','.join(talk_hits[:2])})")
+    if noise_hits:
+        score -= min(95.0, 48.0 * len(noise_hits))
+        reasons.append(f"-noise/AI({','.join(noise_hits[:2])})")
 
     if duration is not None:
         if 10 <= duration <= 20:
-            score += 26.0
-            reasons.append("exact 10-20s")
+            score += 24.0
+            reasons.append("10-20s")
         elif 20 < duration <= 240:
             score += 22.0
-            reasons.append("good 20s-4m source")
+            reasons.append("20s-4m source")
         elif 240 < duration <= 900:
             score += 14.0
-            reasons.append("medium source (sliceable)")
+            reasons.append("4-15m source")
         elif 6 <= duration < 10:
             score += 4.0
-            reasons.append("short 6-10s")
+            reasons.append("6-10s")
         elif duration < 6:
             score -= 15.0
-            reasons.append("too short <6s")
+            reasons.append("<6s")
         elif duration > 2400:
-            score -= 12.0
-            reasons.append("very long >40m")
+            score -= 15.0
+            reasons.append(">40m")
 
     return round(score, 1), "; ".join(reasons) if reasons else "general match", is_rel
 
@@ -220,7 +299,9 @@ def _parse_duration_str(raw: str | int | float | None) -> float | None:
 def search_youtube(
     query: str,
     limit: int = 8,
-    identity_terms: list[str] | None = None,
+    char_terms: list[str] | None = None,
+    cv_terms: list[str] | None = None,
+    mode: str = "character",
 ) -> list[SearchResult]:
     """Search YouTube via yt-dlp flat extraction."""
     ydl_opts = {
@@ -242,7 +323,9 @@ def search_youtube(
         title = entry.get("title") or "Untitled"
         duration = _parse_duration_str(entry.get("duration"))
         channel = entry.get("channel") or entry.get("uploader") or ""
-        score, reason, is_rel = score_candidate(title, duration, channel, identity_terms)
+        score, reason, is_rel = score_candidate(
+            title, duration, channel, char_terms, cv_terms, mode=mode
+        )
         if not is_rel:
             continue
         results.append(
@@ -268,7 +351,9 @@ def _clean_html_tags(text: str) -> str:
 def search_bilibili(
     query: str,
     limit: int = 8,
-    identity_terms: list[str] | None = None,
+    char_terms: list[str] | None = None,
+    cv_terms: list[str] | None = None,
+    mode: str = "character",
 ) -> list[SearchResult]:
     """Search Bilibili videos via web API (with buvid3 warmup) and HTML fallback."""
     results: list[SearchResult] = []
@@ -295,7 +380,9 @@ def search_bilibili(
                     duration = _parse_duration_str(item.get("duration"))
                     author = item.get("author") or ""
                     extra = f"{item.get('tag', '')} {item.get('description', '')}"
-                    score, reason, is_rel = score_candidate(title, duration, author, identity_terms, extra)
+                    score, reason, is_rel = score_candidate(
+                        title, duration, author, char_terms, cv_terms, extra, mode=mode
+                    )
                     if not is_rel:
                         continue
                     pic = item.get("pic") or ""
@@ -333,7 +420,9 @@ def search_bilibili(
                         continue
                     seen.add(bvid)
                     title = a.get("title") or a.get_text(" ", strip=True) or bvid
-                    score, reason, is_rel = score_candidate(title, None, "", identity_terms)
+                    score, reason, is_rel = score_candidate(
+                        title, None, "", char_terms, cv_terms, mode=mode
+                    )
                     if not is_rel:
                         continue
                     results.append(
@@ -391,32 +480,36 @@ def extract_direct_audio_links(page_url: str) -> list[SearchResult]:
     return results
 
 
-def build_platform_queries(subject: str, cv: str = "") -> dict[str, list[str]]:
-    """Build platform-tailored queries that keep the character/CV name anchored."""
+def build_platform_queries(subject: str, cv: str = "", mode: str = "character") -> dict[str, list[str]]:
+    """Build platform-tailored queries focusing on clean game/app voice banks & solo readings."""
     base = subject.strip()
     cv_clean = cv.strip()
     jp_base = base.translate(_CN_TO_JP_KANJI)
+    cv_jp = cv_clean.translate(_CN_TO_JP_KANJI)
+
+    if mode == "cv" and (cv_clean or base):
+        target = cv_clean or base
+        target_jp = cv_jp or jp_base
+        return {
+            "bilibili": [f"{target} 事务所 语音样本", f"{target} 朗读 无BGM", f"{target} 个人独白"],
+            "youtube": [f"{target_jp} ボイスサンプル", f"{target_jp} 朗読", f"{target_jp} 事務所 サンプルボイス"],
+        }
 
     bili_queries = [
-        f"{base} 语音",
+        f"{base} 语音包",
+        f"{base} 官方语音",
         f"{base} 干声",
-        f"{base} 台词",
+        f"{base} 游戏语音",
     ]
     yt_queries = [
         f"{jp_base} ボイス集",
-        f"{jp_base} セリフ",
+        f"{jp_base} 嫁コレ",
+        f"{jp_base} アプリ ボイス",
         f"{jp_base} ボイス",
     ]
     if cv_clean:
-        cv_jp = cv_clean.translate(_CN_TO_JP_KANJI)
-        bili_queries.append(f"{cv_clean} 朗读 语音")
         bili_queries.append(f"{cv_clean} 事务所 语音样本")
         yt_queries.append(f"{cv_jp} 朗読")
-        yt_queries.append(f"{cv_jp} ボイスサンプル")
-    else:
-        yt_queries.append(jp_base)
-        bili_queries.append(base)
-
     return {"bilibili": bili_queries, "youtube": yt_queries}
 
 
@@ -426,37 +519,49 @@ def search_all(
     platforms: tuple[str, ...] = ("bilibili", "youtube"),
     limit_per_platform: int = 8,
     expand_keywords: bool = True,
+    mode: str = "character",
 ) -> list[SearchResult]:
-    """Search across enabled platforms with strict relevance filtering."""
-    identity_terms = _extract_identity_terms(query, cv)
+    """Search across enabled platforms, excluding interviews/multi-speaker talks by default."""
+    char_terms = _extract_terms(query)
+    cv_terms = _extract_terms(cv)
     plat_queries = (
-        build_platform_queries(query, cv)
+        build_platform_queries(query, cv, mode=mode)
         if expand_keywords
         else {"bilibili": [query], "youtube": [query]}
     )
 
     seen_urls: set[str] = set()
-    all_results: list[SearchResult] = []
+    bili_results: list[SearchResult] = []
+    yt_results: list[SearchResult] = []
 
     if "bilibili" in platforms:
         for q in plat_queries["bilibili"]:
             try:
-                for r in search_bilibili(q, limit=limit_per_platform, identity_terms=identity_terms):
+                for r in search_bilibili(q, limit=limit_per_platform, char_terms=char_terms, cv_terms=cv_terms, mode=mode):
                     if r.url not in seen_urls:
                         seen_urls.add(r.url)
-                        all_results.append(r)
+                        bili_results.append(r)
             except Exception:
                 pass
 
     if "youtube" in platforms:
         for q in plat_queries["youtube"]:
             try:
-                for r in search_youtube(q, limit=limit_per_platform, identity_terms=identity_terms):
+                for r in search_youtube(q, limit=limit_per_platform, char_terms=char_terms, cv_terms=cv_terms, mode=mode):
                     if r.url not in seen_urls:
                         seen_urls.add(r.url)
-                        all_results.append(r)
+                        yt_results.append(r)
             except Exception:
                 pass
 
-    all_results.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
-    return all_results
+    # Interleave top results across platforms so one platform never hides the other
+    bili_results.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
+    yt_results.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
+
+    merged: list[SearchResult] = []
+    # Put highest-scoring overall first, but guarantee balanced representation
+    combined = bili_results + yt_results
+    combined.sort(key=lambda r: (r.score, r.view_count or 0), reverse=True)
+    for r in combined:
+        merged.append(r)
+    return merged

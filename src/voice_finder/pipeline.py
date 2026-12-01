@@ -174,9 +174,10 @@ def auto_find_and_prepare(
     language: str | None = "ja",
     whisper_model: str = "small",
     max_eval: int = 4,
+    mode: str = "character",
 ) -> tuple[list[SearchResult], PreparedSample | None]:
     """Search candidates, evaluate up to max_eval valid speech sources, and keep the cleanest continuous one."""
-    candidates = search_all(query, cv=cv, platforms=platforms, limit_per_platform=8)
+    candidates = search_all(query, cv=cv, platforms=platforms, limit_per_platform=8, mode=mode)
     label = name or query
 
     ordered = sorted(
